@@ -2,7 +2,7 @@
 
 CirnoRoute 使用本地 Gemma 4 E4B 分析任务与候选模型资料，再结合用户明确选择的价格偏好，为 Pi 选择回答模型。也可以单独使用 CLI、Python 接口或本地 HTTP API，只获取分类结果。
 
-当前版本为 **v0.6.0**。Pi 扩展用本地 Gemma 4 E4B 分析任务，按官方榜单分项计算 0–10 分，并结合文件保护和价格偏好选模。[榜单评分与操作说明](docs/benchmark-routing.md) · [v0.6.0 修改报告](releases/v0.6.0.md)
+当前版本为 **v0.7.0**。Pi 可以从本机的选模记录学习个人偏好。Super 模式支持按依赖分派工作包，由执行模型操作文件并向统筹交付成果。[v0.7.0 修改报告](releases/v0.7.0.md) · [榜单评分与操作说明](docs/benchmark-routing.md)
 
 ## 主要功能
 
@@ -10,10 +10,10 @@ CirnoRoute 使用本地 Gemma 4 E4B 分析任务与候选模型资料，再结�
 - **能力资料**来自自动同步的官方榜单和手动导入的快照。所需资料不足或读取失败时按缺项调用 DeepSeek Search。
 - **价格偏好**提供希望便宜、均衡、接受昂贵三档。价格独立于能力分，本地运行的 API 费用按 0 计算。
 - **Pi 自动路由**：开启后根据能力与价格选模回答；普通对话隐藏评分，显示实际回答模型。
-- **多模型协作**。开启 `/superbakarouter` 后，路由器按任务需求和价格偏好选出统筹和各个执行模型。统筹派发工作、收取汇报并整合成果。[协作路由说明](docs/team-routing.md)
+- **多模型协作**。开启 `/superbakarouter` 后，本地路由器按任务和价格选统筹及各角色的模型。执行者可在分配的路径内读写文件、运行指定检查。统筹按依赖派工，依据实际成果验收或返工。[协作路由说明](docs/team-routing.md)
 - **独立分类**：`/classify` 只显示评分与推荐，不切换模型，也不执行任务。
 - **后台管理**：Pi 扩展按需准备模型与 llama.cpp，并管理自己启动的后台进程。
-- **习惯路由**：手动选择及 Gemma 路由成功使用累计到默认 5 次后，允许 E5 匹配同类任务直接复用模型；命中不再强化，可随时关闭。
+- **轻量模型偏好**从成功的手动选择、自动路由和统筹验收中学习。普通回答、统筹和执行工单在本机分别累计，采用候选前仍检查硬性要求和可用性。[模型偏好与 E5 习惯](docs/task-habits.md)
 - **文件保护**：指定文件或目录后，按本地规则限制可用模型；没有许可模型时拦截，价格与习惯不能解除限制。
 - **路由可靠性改进**：缺少任务材料时暂停自动回答，失败通道短暂冷却；已学习的多语言代表样本保留更久，相同输入可跳过 E5 编码。详见 [自动路由](docs/automatic-routing.md)和[习惯路由](docs/task-habits.md)。
 - **首次跨语言复用**由本地 Gemma 核验任务类型和约束。榜单模式在采用习惯模型前复核当前任务分、硬性要求和价格。
@@ -142,9 +142,10 @@ PYKEYS
 | `/bakarouter` | 开启普通输入的自动选模与回答 |
 | `/bakarouter off` | 关闭自动路由，保留当前模型 |
 | `/bakarouter status` | 查看自动路由状态和暂时冷却的模型 |
-| `/bakahabits status` | 查看习惯学习、默认 5 次门槛及记录数量 |
-| `/bakahabits off` / `on` | 关闭或开启习惯学习与语义匹配 |
-| `/bakahabits threshold 5` / `clear` | 调整门槛或清空习惯记录 |
+| `/bakahabits status` | 查看习惯总开关、E5 门槛及记录数量 |
+| `/bakahabits off` / `on` | 关闭或开启轻量模型偏好和 E5 习惯的总开关 |
+| `/bakahabits threshold 5` / `clear` | 调整 E5 门槛或清空习惯记录 |
+| `/bakaprefs status` / `on` / `off` / `clear` | 查看、开启、关闭或清空轻量模型偏好 |
 | `/bakaprivacy add <路径>` / `remove <路径>` | 添加或移除文件、目录保护规则 |
 | `/bakaprivacy local provider/model` / `trust provider/model` | 登记本地或可信执行模型，绑定当前端点 |
 | `/bakaprivacy revoke provider/model` / `status` | 撤销模型许可或查看保护状态 |
@@ -235,6 +236,7 @@ node --test packages/pi-extension/*.test.mjs
 - [本地模型自动准备及生命周期](docs/pi-managed-runtime.md)
 - [本地语义匹配与习惯路由](docs/task-habits.md)
 - [受保护文件与可信模型](docs/file-privacy.md)
+- [v0.7.0 修改报告](releases/v0.7.0.md)
 - [v0.6.0 修改报告](releases/v0.6.0.md)
 - [v0.5.0 版本说明](releases/v0.5.0.md)
 - [v0.4.0 历史版本说明](releases/v0.4.0.md)

@@ -37,6 +37,12 @@ export function readConfig(file) {
       || typeof h.file !== 'string' || !h.file || typeof h.cache !== 'string' || !h.cache) fail('INVALID_CONFIG');
     h.file = resolve(dirname(file), h.file); h.cache = resolve(dirname(file), h.cache);
   }
+  if (cfg.preferences !== undefined) {
+    const preferences = cfg.preferences;
+    if (!preferences || typeof preferences.enabled !== 'boolean'
+      || typeof preferences.file !== 'string' || !preferences.file.trim()) fail('INVALID_CONFIG');
+    preferences.file = resolve(dirname(file), preferences.file);
+  }
   for (const key of ['pricing_file', 'researched_pricing_file', 'price_preference_file', 'privacy_file']) {
     if (cfg[key] !== undefined) {
       if (typeof cfg[key] !== 'string' || !cfg[key].trim()) fail('INVALID_CONFIG');
@@ -82,6 +88,9 @@ export function readConfig(file) {
     }
   }
   cfg.classifier_token_file = resolve(dirname(file), cfg.classifier_token_file);
+  if (cfg.preferences && [resolve(file), cfg.classifier_token_file, cfg.gateway_token_file,
+    cfg.pricing_file, cfg.researched_pricing_file, cfg.price_preference_file, cfg.privacy_file,
+    cfg.habits?.file, cfg.habits?.cache].includes(cfg.preferences.file)) fail('INVALID_CONFIG');
   return cfg;
 }
 

@@ -10,8 +10,9 @@
 
 ## 当前版本
 
-- `v0.6.0` 为当前版本，包含官方榜单同步、十分制任务分、定向能力补查和 Pi 多模型协作。[修改报告](../releases/v0.6.0.md)
-- `v0.5.0` 为上一版，可回退到四分制 Pi 路由，并继续使用文件保护、官方 API 参考价格及跨语言习惯核验。[版本说明](../releases/v0.5.0.md)
+- `v0.7.0` 为当前版本，支持 Super 工作包使用受限工作区工具、按依赖派工及验收，新增本地模型偏好。[版本说明](../releases/v0.7.0.md)
+- `v0.6.0` 为上一版，包含官方榜单同步、十分制任务分、定向能力补查和报告式 Pi 多模型协作。[版本说明](../releases/v0.6.0.md)
+- `v0.5.0` 可用于恢复四分制 Pi 路由，支持文件保护、官方 API 参考价格及跨语言习惯核验。[版本说明](../releases/v0.5.0.md)
 - `v0.4.0` 含 E5 语义匹配及习惯路由。需要限制文件外发的会话应使用 v0.5.0 或更高版本。
 - `v0.3.0`：使用内置原生推理和 V2.1 评分标准，不读取习惯库。
 - `v0.2.0`：更早版本，使用 V2 提示词与插件管理的 llama-server，已包含能力研究、价格偏好及 Pi 实际路由。
@@ -20,8 +21,8 @@
 - `v0.1.1`：更早的 V2 单次分类实现。与 `v0.2.0` 发布标签共用提示词 `router-system-v2.txt`，SHA-256 为 `6fed39a057ef5e90be1f0be0a213ec900c6b8a698c2d520c8773613b3895d266`。
 - `v0.1.0-v3-baseline`：切换前的 V3 完整源码快照，保留用于回退和比较。
 - Python 项目、模块、Pi 插件、原生包与语义包共同使用项目版本；提示词及任务类型 schema 独立编号。发布标签固定，后续修复另发新版本。
-- 实际机器上的密钥、会话、模型缓存与日志保留在 `.runtime/`、`../Pi/.state/`、已有模型缓存中，不进入 Git，也不随代码版本回退。
-- `releases/v0.6.0.md` 记录当前版本的功能、使用方式和评分口径。实际 GGUF 和 llama.cpp 下载由 `src/cirno_route/resources/local-runtime-v1.json` 固定并校验，E5 下载由 `packages/pi-extension/semantic-runtime/model.json` 固定并校验。
+- 本机的密钥、会话、偏好、习惯、缓存和日志留在原位置，切换源码时一并保留。
+- GGUF 和 llama.cpp 下载由 `src/cirno_route/resources/local-runtime-v1.json` 固定并校验，E5 下载由 `packages/pi-extension/semantic-runtime/model.json` 固定并校验。
 
 ## 2026-10-20 恢复验证
 
@@ -57,12 +58,12 @@ node --test packages/pi-extension/*.test.mjs
 这是源码及锁定依赖的人工回退流程，尚未实现自动发布目录切换。开始前退出 Pi，并停止自己启动的独立分类 HTTP 服务；不要终止其他应用的 llama.cpp 服务。
 
 1. 在项目目录运行 `git status --short`，必须没有未提交文件。有开发改动时先保留现场，明确保存方式；未经用户要求，不为回退自行创建提交，勿用 `reset --hard` 或 `clean` 丢弃改动。
-2. 要从 v0.6.0 回退到上一版的四分制 Pi 路由，请获取标签并恢复 v0.5.0 的源码与依赖。
+2. 从 v0.7.0 回退时，切换到上一版固定标签 `v0.6.0` 并同步锁定依赖。保留 `.runtime/model-preferences.json` 和已有习惯、会话等本地数据，以便切回时继续使用。[v0.6.0 版本说明](../releases/v0.6.0.md)
 
 ```bash
 # 从仓库根目录执行
 git fetch origin --tags
-git switch --detach v0.5.0
+git switch --detach v0.6.0
 uv sync --frozen --python 3.12
 ./scripts/install-native-runtime.sh
 ./scripts/install-semantic-runtime.sh
@@ -73,7 +74,7 @@ uv sync --frozen --python 3.12
 5. 回到当前版本并恢复锁定的原生与语义依赖：
 
 ```bash
-git switch --detach v0.6.0
+git switch --detach v0.7.0
 uv sync --frozen --python 3.12
 ./scripts/install-native-runtime.sh
 ./scripts/install-semantic-runtime.sh

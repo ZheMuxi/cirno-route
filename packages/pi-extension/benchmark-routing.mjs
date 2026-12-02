@@ -50,6 +50,7 @@ export class BoardRouting {
     this.refreshing = null;
     this.adminQueue = Promise.resolve();
     this.shutdown = new AbortController();
+    this.revision = 0;
   }
   adminRequest(body) {
     const { signal } = this.shutdown;
@@ -81,7 +82,7 @@ export class BoardRouting {
     }
     this.refreshAction = action;
     this.initialStatus = this.adminRequest({ action:'status' });
-    this.refreshing = this.adminRequest({ action }).finally(() => { this.refreshing = null; });
+    this.refreshing = this.adminRequest({ action }).finally(() => { this.refreshing = null; this.revision++; });
     return this.refreshing;
   }
   async status() {
@@ -90,7 +91,9 @@ export class BoardRouting {
   }
   async import(source, path) {
     if (this.refreshing) await this.refreshing;
-    return this.adminRequest({ action: 'import', source, path });
+    const result = await this.adminRequest({ action: 'import', source, path });
+    this.revision++;
+    return result;
   }
   async score(cfg, text, { signal, images, getModels, activeTools, thinking, worker, coordinator, onProgress }) {
     if (!text?.trim() || Buffer.byteLength(text) > 10000) fail(text?.trim() ? 'CONTEXT_TOO_LARGE' : 'EMPTY_TASK');
@@ -113,7 +116,9 @@ export class BoardRouting {
       this.profiles.set(key, needs);
     }
     const required = new Set(needs.task_profile.requirements);
-    if (coordinator) required.add('tools');
+    // The caller supplies the tools this role can actually use. A workspace worker
+    // needs a tool-capable model even if Gemma described the deliverable as plain text.
+    if (coordinator || (worker && activeTools.length)) required.add('tools');
     if (images) required.add('vision');
     if (needs.context_tokens > 0) required.add('long_context');
     const task = { primary: needs.primary, secondary: needs.secondary, input_status: needs.input_status,
@@ -126,7 +131,7 @@ export class BoardRouting {
       if (Array.isArray(m.input)) hard.vision = m.input.includes('image') && hard.vision !== false;
       if (Number.isFinite(m.contextWindow)) hard.long_context = m.contextWindow >= (needs.context_tokens || 32768) && hard.long_context !== false;
       else if (needs.context_tokens > 0) hard.long_context = false;
-      if (!activeTools.length || worker) hard.tools = false;
+      if (!activeTools.length) hard.tools = false;
       if (worker || (!activeTools.some(t => /web|browse|search.internet/i.test(t)) && hard.web !== true)) hard.web = false;
       if (worker) hard.vision = false;
       const level = worker ? null : (m.thinkingLevelMap && Object.hasOwn(m.thinkingLevelMap, thinking)
