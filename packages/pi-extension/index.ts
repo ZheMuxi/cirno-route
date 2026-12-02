@@ -10,7 +10,9 @@ import { classifyCatalog, eligibleCatalog, formatResearch, validateResearch } fr
 import { PricePreference, PricingError, PRICE_MODES, priceMode, recommend, resolvePrice } from './pricing.mjs';
 import { loadEffectivePrices, syncResearchPrices } from './pricing-sync.mjs';
 import { buildPricingContext } from './pricing-context.mjs';
-import { RoutingError, sameModel, switchRecommendedModel, switchHabitModel } from './routing.mjs';
+import { RoutingError, sameModel, switchRecommendedModel, switchHabitModel, switchPreferredModel } from './routing.mjs';
+import { PreferenceStore, registerPreferenceCommand } from './preference-store.mjs';
+import { preferenceId, preferenceCandidates, buildPreferenceScope, PreferenceApprovals } from './preference-routing.mjs';
 import { SemanticBackend } from './semantic-backend.mjs';
 import { HabitStore, HabitError, hash, habitScope, manualTaskProfile, validProfile, TAXONOMY } from './habits.mjs';
 import { createPrivacyGuard } from './privacy.mjs';
@@ -18,6 +20,7 @@ import { PrivacyError } from './privacy-policy.mjs';
 import { ModelHealth } from './model-health.mjs';
 import { binding, TEAM_GUIDE, TeamError, TeamTurn } from './team-router.mjs';
 import { registerTeamTools, TEAM_TOOLS } from './team-tools.mjs';
+import { runTeamSession, workerTools } from './team-session.mjs';
 
 type RecordData = Awaited<ReturnType<typeof classify>> | { error: string };
 const ENTRY = 'cirno-classification';
@@ -42,6 +45,8 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   let preparingTeam: AbortController | null = null;
   let abortTeamRun: (() => void) | null = null;
   let lastTeam: ReturnType<TeamTurn['status']> | null = null;
+  let lastContinuation = '';
+  let stalledTeam = false;
   const modeLabel = () => superMode ? '协作路由：开' : automatic ? '自动路由：开' : '自动路由：关';
   function closeTeam(cancelRun = false) {
     if (cancelRun) preparingTeam?.abort();
@@ -69,6 +74,13 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     semantic: new SemanticBackend(fileURLToPath(new URL('../..', import.meta.url)), cfg.habits.cache),
   } : null);
   let manualModel: ExtensionContext['model'] | null = null;
+  const preferences = cfg.preferences && process.env.CIRNO_HABITS !== '0' ? new PreferenceStore(cfg.preferences) : null;
+  const approvals = new PreferenceApprovals();
+  let boardRevision = boards?.revision;
+  type PreferenceScope = ReturnType<typeof buildPreferenceScope>;
+  type ActiveModel = NonNullable<ExtensionContext['model']>;
+  let pendingPreference: { id: string; text: string; scope: PreferenceScope; source: 'automatic' | 'manual';
+    modelId: string; epoch: number; current: () => boolean; completed: boolean; failed: boolean } | null = null;
   const health = new ModelHealth();
   let turnModels: NonNullable<ExtensionContext['model']>[] = [];
   let turnHealthMessages: any[] = [];
@@ -82,6 +94,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   const verifiedTasks = new Map<string, { vector: number[]; profile: any; groupKey: string }>();
   const privacy = createPrivacyGuard(pi, cfg, { onChange: () => {
     closeTeam(true);
+    approvals.clear(); pendingPreference = null;
     routeEpoch++; pendingUse = null; manualModel = null;
     verifiedTasks.clear();
     for (const controller of active) controller.abort();
@@ -117,6 +130,61 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   }
   function learningEnabled(ctx: ExtensionContext) {
     try { return !!habits?.store.enabled(); } catch (error) { habitFailure(error, ctx); return false; }
+  }
+
+  function preferencesEnabled(ctx: ExtensionContext) {
+    return !!boards && !!preferences?.status().enabled && (!habits || learningEnabled(ctx));
+  }
+  registerPreferenceCommand(pi, preferences, {
+    notice: habitNotice,
+    availability: ctx => !boards ? '当前配置未启用榜单资格核验。'
+      : habits && !learningEnabled(ctx) ? '习惯总开关已关闭，使用 /bakahabits on 恢复。' : '',
+    onChange() {
+      routeEpoch++;
+      pendingPreference = null; pendingUse = null; manualModel = null;
+      approvals.clear();
+      closeTeam(true);
+    },
+  });
+  function preferenceView(ctx: ExtensionContext, getModels: () => ActiveModel[], role: string, mode: string,
+    tools: string[], prices = effectivePrices(ctx)) {
+    if (boards?.revision !== boardRevision) {
+      approvals.clear(); boardRevision = boards?.revision;
+    }
+    const models = preferenceCandidates(cfg, ctx, getModels());
+    return { models, generation: preferences?.generation(), scope: buildPreferenceScope({ role, priceMode: mode, models, prices, tools,
+      thinking: role.startsWith('worker:') ? null : pi.getThinkingLevel?.(),
+      restricted: privacy.restricted(ctx) }) };
+  }
+  type PreferenceView = ReturnType<typeof preferenceView>;
+  async function choosePreference(task: string, ctx: ExtensionContext, signal: AbortSignal,
+    view: () => PreferenceView, initial: PreferenceView, score: () => Promise<any>) {
+    const { scope, models } = initial;
+    const hit = preferences?.lookup({ text: task, scope });
+    if (!hit || signal.aborted) return null;
+    const model = models.find(m => preferenceId(m) === hit.modelId);
+    if (!model) return null;
+    // An unobserved wording must establish its own requirements, even for a strong prediction.
+    if (!approvals.get(task, scope)?.has(hit.modelId)) await score();
+    const isCurrent = (candidate: ActiveModel) => {
+      if (signal.aborted || !preferencesEnabled(ctx) || !sameModel(model, candidate)) return false;
+      try {
+        const live = view();
+        return live.scope.namespace === scope.namespace && live.models.some(m => binding(m) === binding(candidate))
+          && approvals.get(task, scope)?.has(hit.modelId) === true
+          && preferences?.lookup({ text: task, scope })?.modelId === hit.modelId;
+      } catch { return false; }
+    };
+    return isCurrent(model) ? { ...hit, model: { ...model }, isCurrent } : null;
+  }
+  function stagePreference(text: string, source: 'automatic' | 'manual', ctx: ExtensionContext,
+    model: ActiveModel, initial: PreferenceView, view: () => PreferenceView) {
+    if (!initial.models.some(m => binding(m) === binding(model))) return;
+    pendingPreference = { id: randomUUID(), text, source, scope: initial.scope, modelId: preferenceId(model),
+      epoch: routeEpoch, completed: false, failed: false,
+      current: () => preferencesEnabled(ctx) && preferences!.generation() === initial.generation
+        && view().scope.namespace === initial.scope.namespace
+        && binding(ctx.model) === binding(model) };
   }
 
   pi.registerEntryRenderer<RecordData>(ENTRY, (entry) => new Text(formatResult(entry.data), 1, 1));
@@ -161,9 +229,10 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     }
   }
   async function scoreTask(text: string, ctx: ExtensionContext, { signal, getModels, limitConfigured,
-    images = false, includeTaskProfile = false, worker = false, coordinator = false, onProgress }) {
+    images = false, includeTaskProfile = false, worker = false, coordinator = false,
+    activeTools = pi.getActiveTools?.() ?? [], onProgress }) {
     if (boards) return boards.score(cfg, text, {signal, images, worker, coordinator, onProgress,
-      activeTools: pi.getActiveTools?.() ?? [], thinking: pi.getThinkingLevel?.(),
+      activeTools, thinking: pi.getThinkingLevel?.(),
       getModels: () => getModels().filter(m => health.isAvailable(m)
         && (!ctx.scopedModels?.length || ctx.scopedModels.some(s => binding(s.model) === binding(m))))});
     const classificationConfig = limitConfigured && cfg.candidate_source !== 'pi' && Array.isArray(cfg.candidates)
@@ -185,15 +254,66 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   }
   function beginTeam(ctx: ExtensionContext, preference: string) {
     abortTeamRun = () => ctx.abort();
+    lastContinuation = '';
+    stalledTeam = false;
+    const workerRunId = randomUUID();
+    const workerView = ({ ctx: current, getModels, role }) => preferenceView(current, getModels,
+      'worker:' + role.mode, preference, workerTools(role.mode, pi.getActiveTools(), role.checks));
     team = new TeamTurn({ coordinator: ctx.model!, preference, sessionId: ctx.sessionManager?.getSessionId?.(),
       guard: guardTeam, models: teamModels, prices: effectivePrices, notify: teamNotice,
       available: async (m, signal) => (await eligibleCatalog(cfg, [m], signal)).length === 1,
-      score: async (task, current, signal, getModels) => {
+      preferenceScope: input => {
+        if (!preferencesEnabled(input.ctx)) return null;
+        const { scope, generation } = workerView(input);
+        return { namespace: scope.namespace, generation };
+      },
+      selectPreference: async input => {
+        if (!preferencesEnabled(input.ctx)) return null;
+        const view = () => workerView(input);
+        return choosePreference(input.task, input.ctx, input.signal, view, view(), input.score);
+      },
+      recordPreference: async input => {
+        if (!input.selectionScope || !preferencesEnabled(input.ctx)) return;
+        const view = workerView(input);
+        const id = preferenceId(input.model);
+        if (view.scope.namespace !== input.selectionScope.namespace || view.generation !== input.selectionScope.generation
+          || !approvals.qualified(input.result).includes(id)) return;
+        const epoch = routeEpoch;
+        await preferences!.record({ text: input.task, scope: view.scope, modelId: id, source: 'automatic',
+          id: workerRunId + '/' + input.id, shouldRecord: () => epoch === routeEpoch && !input.signal.aborted
+            && preferencesEnabled(input.ctx) && preferences!.generation() === view.generation
+            && workerView(input).scope.namespace === view.scope.namespace });
+      },
+      runWorker: (model, packet, current, signal, options) => {
+        const selected = { ...model };
+        const endpoint = binding(selected);
+        return runTeamSession(selected, packet, current, signal, {
+          ...options, activeTools: () => pi.getActiveTools(), privacyFile: cfg.privacy_file,
+          guard(data) {
+            guardTeam(current, data);
+            if (!teamModels(current).some(m => binding(m) === endpoint)) {
+              throw new PrivacyError('PRIVACY_TEAM_WORKER_UNAVAILABLE');
+            }
+          },
+        });
+      },
+      score: async (task, current, signal, getModels, role = { mode: 'report', checks: [] }) => {
         if (busy) throw new TeamError('TEAM_BUSY');
+        const tools = workerTools(role.mode, pi.getActiveTools(), role.checks);
+        if ((role.mode !== 'report' && !tools.length) ||
+            (role.mode === 'implement' && !tools.some(name => name === 'write' || name === 'edit')) ||
+            (role.checks?.length && !tools.includes('check'))) throw new TeamError('TEAM_ROLE_TOOLS_UNAVAILABLE');
         busy = true;
         try {
-          return await scoreTask(task, current, { signal, getModels, limitConfigured: true, worker:true,
+          const input = { ctx: current, getModels, role };
+          const initial = preferencesEnabled(current) ? workerView(input) : null;
+          const revision = boards?.revision;
+          const result = await scoreTask(task, current, { signal, getModels, limitConfigured: true, worker:true, activeTools:tools,
             onProgress: message => current.ui.setStatus(ENTRY, message) });
+          if (initial && !signal.aborted && revision === boards?.revision && workerView(input).scope.namespace === initial.scope.namespace) {
+            approvals.remember(task, initial.scope, result);
+          }
+          return result;
         } finally { busy = false; current.ui.setStatus(ENTRY, modeLabel()); }
       },
     });
@@ -240,11 +360,36 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
         isActive: () => automatic && epoch === routeEpoch,
         signal, abort: () => ctx.abort(), state,
       };
+      const light = !showScores && !images && preferencesEnabled(ctx);
       const learn = !showScores && !coordinator && !images && learningEnabled(ctx);
+      const view = (book?: typeof prices) => preferenceView(ctx, getModels, coordinator ? 'coordinator' : 'ordinary',
+        mode, pi.getActiveTools?.() ?? [], book);
+      const initialView = light ? view(prices) : null;
+      const revision = boards?.revision;
+      let preferredSwitchFailed = false;
       const target = coordinator ? '统筹以下任务：理解目标、按需要拆分和派工、核对各部分并整合交付；需要调用工具。\n用户任务：' + text : text;
       let scored;
       const scores = () => scored ??= scoreTask(target, ctx, { signal, images, coordinator, includeTaskProfile: learn,
-        getModels, limitConfigured: restricted || coordinator, onProgress });
+        getModels, limitConfigured: restricted || coordinator, onProgress }).then(result => {
+          if (initialView && !signal.aborted && epoch === routeEpoch && revision === boards?.revision
+            && view().scope.namespace === initialView.scope.namespace) approvals.remember(text, initialView.scope, result);
+          return result;
+        });
+      if (initialView) {
+        const selection = await choosePreference(text, ctx, signal, view, initialView, scores);
+        if (selection) {
+          try {
+            const outcome = await switchPreferredModel(selection, mode, routeOptions);
+            if (outcome.status === 'skipped') return;
+            if (coordinator) { guardTeam(ctx, undefined); beginTeam(ctx, mode); }
+            habitNotice(`本地偏好命中（${selection.kind === 'exact' ? '相同任务' : '相近任务'}，${selection.supports} 条支持）：${outcome.provider}/${outcome.model}。`, ctx);
+            return;
+          } catch (error) {
+            if (!(error instanceof RoutingError) || !['ROUTER_MODEL_UNAVAILABLE','ROUTER_SWITCH_FAILED'].includes(error.code)) throw error;
+            preferredSwitchFailed = true;
+          }
+        }
+      }
       let scope: string | undefined, embedding: number[] | undefined;
       if (learn && habits) {
         // Temporary channel failures must not create a different learning scope.
@@ -352,10 +497,14 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
           guardTeam(ctx, undefined);
           beginTeam(ctx, mode);
         }
-        if (outcome.status !== 'skipped' && learn && scope && validProfile(result.task_profile) && result.task_profile.reusable) {
+        if (outcome.status !== 'skipped' && initialView && !preferredSwitchFailed && ctx.model
+          && approvals.qualified(result).includes(preferenceId(ctx.model))) {
+          stagePreference(text, 'automatic', ctx, { ...ctx.model }, initialView, view);
+        }
+        if (outcome.status !== 'skipped' && !light && learn && scope && validProfile(result.task_profile) && result.task_profile.reusable) {
           pendingUse = { id: randomUUID(), source: 'gemma', text, profile: result.task_profile,
             scope, provider: outcome.provider, model: outcome.model, epoch, embedding };
-        } else if (outcome.status !== 'skipped' && learn) {
+        } else if (outcome.status !== 'skipped' && !light && learn) {
           habitNotice('本轮类型或任务材料不适合复用，不计入习惯；回答模型仍按分类结果选择。', ctx);
         }
         if (ctx.mode === 'json' && outcome.status !== 'skipped') {
@@ -516,12 +665,22 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       const option = args.trim().toLowerCase();
       if (option === 'status') {
         const info = team?.status() ?? lastTeam;
-        const states = { assigned: '已分配', running: '执行中', reported: '已汇报', failed: '未完成',
+        const states = { assigned: '已分配', running: '执行中', reported: '待验收', accepted: '已验收',
+          rework: '待返工', stale: '前置成果已变化，待复验', blocked: '受阻', failed: '执行失败',
           unsent: '未派发', cancelled: '已取消' };
-        const jobs = info?.jobs.map(j => j.role + ' → ' + (j.attempts.join(' → ') || j.model)
-          + '（' + states[j.state] + '，派发 ' + j.attempts.length + ' 次）') ?? [];
+        const jobs = info?.jobs.map(j => {
+          const details = [states[j.state], '累计派发 ' + j.attempts.length + ' 次'];
+          if (j.revision > 1) details.push('第 ' + j.revision + ' 版');
+          if (j.dependencies.length) details.push('前置 ' + j.dependencies.join('、'));
+          if (j.state === 'running' && j.progress) {
+            details.push((j.progress.event === 'tool' ? '工具调用 ' : '模型请求 ') + j.progress.count);
+          }
+          if (j.error) details.push(j.error);
+          return j.id + ' ' + j.role + ' → ' + (j.attempts.join(' → ') || j.model) + '（' + details.join('，') + '）';
+        }) ?? [];
         teamNotice(ctx, '协作路由：' + (superMode ? '开' : '关') + '；价格偏好：' + PRICE_MODES[pricePreference.get()]
-          + (info ? '\n' + (team ? '本轮' : '上轮') + '统筹：' + info.coordinator + (jobs.length ? '\n' + jobs.join('\n') : '；没有工作包。') : '；尚无分工。'));
+          + (info ? '\n' + (team ? '本轮' : '上轮') + '统筹：' + info.coordinator + (jobs.length ? '\n' + jobs.join('\n') : '；没有工作包。') : '；尚无分工。')
+          + (info && stalledTeam ? '\n统筹未推进待办，协作已暂停。' : ''));
         return;
       }
       if (!['', 'on', 'off'].includes(option)) { teamNotice(ctx, '用法：/superbakarouter [on | off | status]'); return; }
@@ -560,6 +719,8 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
           verifiedTasks.clear();
           await habits.store.configure({ ...(threshold ? { threshold: Number(threshold[1]) } : {}),
             ...(['on', 'off'].includes(option) ? { enabled: option === 'on' } : {}), clear: option === 'clear' });
+          approvals.clear(); pendingPreference = null;
+          if (option === 'clear' && preferences) await preferences.configure({ clear: true });
           if (option === 'off') await habits.semantic.close();
         }
         const data = habits.store.read();
@@ -571,18 +732,19 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   });
   pi.on('session_start', async (_event, ctx) => {
     closeTeam(); lastTeam = null;
+    stalledTeam = false;
     if (superMode) automatic = false;
     setTeamTools(false);
     superMode = false;
     routeEpoch++; pendingUse = null; manualModel = null;
-    verifiedTasks.clear();
+    verifiedTasks.clear(); approvals.clear(); pendingPreference = null;
     privacy.start(ctx);
     if (boards) void boards.start().catch(() => {});
     if (ctx.mode === 'tui') ctx.ui.setStatus(ENTRY, modeLabel());
   });
   pi.on('before_agent_start', async (event, ctx) => {
     closeTeam();
-    pendingUse = null;
+    pendingUse = null; pendingPreference = null;
     snapshotModels(ctx);
     turnHealthMessages = [];
     try { privacy.observe(event, ctx); }
@@ -606,6 +768,16 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       return;
     }
     // An explicit manual selection owns the next turn; when routing is off it remains the current choice.
+    if (manualModel && sameModel(manualModel, ctx.model) && preferencesEnabled(ctx)) {
+      manualModel = null;
+      if (privacy.enforce(ctx) && !event.images?.length && ctx.model) {
+        const mode = pricePreference.get();
+        const models = () => privacy.models(ctx, ctx.modelRegistry.getAvailable()).filter(m => health.isAvailable(m));
+        const view = () => preferenceView(ctx, models, 'ordinary', mode, pi.getActiveTools?.() ?? []);
+        stagePreference(event.prompt, 'manual', ctx, { ...ctx.model }, view(), view);
+      }
+      return;
+    }
     if (manualModel && sameModel(manualModel, ctx.model) && learningEnabled(ctx)) {
       if (!privacy.enforce(ctx)) return;
       if (!event.images?.length) {
@@ -620,7 +792,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       return;
     }
     if (automatic) await run(event.prompt, ctx, !!event.images?.length, false);
-    if (!privacy.enforce(ctx)) pendingUse = null;
+    if (!privacy.enforce(ctx)) { pendingUse = null; pendingPreference = null; }
   });
   pi.on('model_select', async (event) => {
     if (routeState && event.source === 'set' && sameModel(event.model, routeState.switchingTo)) return;
@@ -641,6 +813,15 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
         text: final.content.some(part => part.type === 'text' && part.text.trim()) ? 'nonempty' : '' }] });
     if (event.messages.some(message => message.role === 'toolResult' && message.isError)) {
       turnHealthMessages.push({ role: 'toolResult', isError: true });
+    }
+    if (pendingPreference) {
+      const use = pendingPreference;
+      const replies = event.messages.filter(m => m.role === 'assistant');
+      use.completed = final?.stopReason === 'stop' && final.content.some(c => c.type === 'text' && c.text.trim());
+      if (!use.completed || use.epoch !== routeEpoch || ctx.signal?.aborted ||
+          replies.some(m => JSON.stringify([m.provider, m.model]) !== use.modelId || ['error','aborted','length'].includes(m.stopReason)) ||
+          event.messages.some(m => m.role === 'toolResult' && m.isError) ||
+          event.messages.filter(m => m.role === 'user').length > 1) use.failed = true;
     }
     const use = pendingUse; pendingUse = null;
     if (!use || !habits || use.epoch !== routeEpoch || ctx.signal?.aborted) return;
@@ -664,7 +845,35 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       if (!signal.aborted && !(error instanceof ClassifierError && error.code === 'SEMANTIC_INPUT_TOO_LONG')) habitFailure(error, ctx);
     } finally { active.delete(controller); ctx.ui.setStatus(ENTRY, modeLabel()); }
   });
+  pi.on('agent_before_settle', async (event, ctx) => {
+    if (!superMode || !team || event.outcome !== 'completed' || ctx.signal?.aborted ||
+        team.controller.signal.aborted || event.continue || event.context.pendingMessages.length) return;
+    const jobs = team.status().jobs;
+    const pending = jobs.filter(j => !['accepted', 'blocked', 'cancelled', 'unsent'].includes(j.state));
+    if (!pending.length) return;
+    if (!privacy.enforce(ctx)) return;
+    // A settlement boundary ensures the same coordinator and child task state
+    // survive the continuation. Repeated final prose alone cannot consume more calls.
+    const progress = JSON.stringify(jobs.map(j => [j.id, j.revision, j.state, j.attempts.length]));
+    if (progress === lastContinuation) {
+      stalledTeam = true;
+      teamNotice(ctx, '统筹收到提醒后仍有工作包未推进，本轮已暂停。通过 /superbakarouter status 查看未完成项。');
+      return;
+    }
+    lastContinuation = progress;
+    const summary = pending.slice(0, 16).map(j => j.id + '=' + j.state).join('，');
+    return { continue: true, entries: [{ type: 'custom_message' as const, customType: 'cirno-team-continue',
+      display: false, content: '协作任务仍有 ' + pending.length + ' 项待办。' + summary +
+        '。使用 cirno_team_status 查看完整分工，检查依赖，派发可执行的工作，依据实际证据验收或返工。若确实需要用户决定、预算或材料，记录具体阻碍并汇报。' }] };
+  });
   pi.on('agent_settled', async (event, ctx) => {
+    const use = pendingPreference;
+    pendingPreference = null;
+    const teamComplete = !superMode || (!!team && !stalledTeam && team.status().jobs.every(job => job.state === 'accepted'));
+    if (use && preferences && teamComplete && use.completed && !use.failed) {
+      const current = () => !event.aborted && !ctx.signal?.aborted && use.epoch === routeEpoch && use.current();
+      await preferences.record({ ...use, shouldRecord: current });
+    }
     closeTeam();
     health.recordTurn(turnHealthMessages, { cancelled: event.aborted || !!ctx.signal?.aborted, models: turnModels });
     turnHealthMessages = [];
@@ -690,6 +899,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     pendingUse = null; manualModel = null;
     verifiedTasks.clear();
     for (const controller of active) controller.abort();
+    approvals.clear(); pendingPreference = null;
     privacy.close();
     await Promise.all([backend.close(), habits?.semantic.close(), boards?.close()]);
   });

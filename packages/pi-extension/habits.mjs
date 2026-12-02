@@ -110,7 +110,16 @@ function retainRepresentatives(samples) {
   return samples.filter((_,index)=>index!==redundant);
 }
 
+function enabledFileKey(file) {
+  try {
+    const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
+    return stat ? `${stat.dev}/${stat.ino}/${stat.size}/${stat.mtimeNs}/${stat.ctimeNs}` : null;
+  } catch { fail('HABITS_FILE_INVALID'); }
+}
+
 export class HabitStore {
+  #enabledCache;
+
   constructor(cfg) { this.cfg=cfg; this.file=cfg.file; }
   fresh() { return {schema_version:'1',fingerprint:SEMANTIC_MODEL.fingerprint,enabled:this.cfg.enabled,
     threshold:this.cfg.threshold,groups:[],receipts:[]}; }
@@ -169,7 +178,23 @@ export class HabitStore {
       return result ?? true;
     } finally { closeSync(fd); try{unlinkSync(lock);}catch{} try{unlinkSync(temp);}catch{} }
   }
-  enabled() { return this.read().enabled; }
+  enabled() {
+    const key = enabledFileKey(this.file);
+    if (key === null) {
+      this.#enabledCache = undefined;
+      return this.cfg.enabled;
+    }
+    let state = this.#enabledCache;
+    if (state?.key !== key) {
+      state = { key };
+      try { state.enabled = this.read().enabled; }
+      catch (error) { state.error = error; }
+      // A peer may replace the file while it is being validated.
+      if (enabledFileKey(this.file) === key) this.#enabledCache = state;
+    }
+    if (state.error) throw state.error;
+    return state.enabled;
+  }
   async configure(options) {
     return this.update(data=>{
       if(options.enabled!==undefined) {

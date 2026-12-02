@@ -25,8 +25,20 @@ export async function switchHabitModel(hit, pricePreference, options) {
     price_preference:pricePreference, reason:'habit', source:'habit' }, options);
 }
 
+export async function switchPreferredModel(selection, pricePreference, options) {
+  const expected = selection.model;
+  const guard = model => model && model.provider === expected.provider && model.id === expected.id &&
+    model.api === expected.api && model.baseUrl === expected.baseUrl && selection.isCurrent(model);
+  return switchTargetModel({ provider: expected.provider, model: expected.id,
+    price_preference: pricePreference, reason: selection.kind, source: 'preference' }, {
+    ...options, getModels: () => options.getModels().filter(m => m.provider === expected.provider && m.id === expected.id && guard(m)),
+    isAvailable: async m => await options.isAvailable(m) && guard(m),
+    eligibleAfterSwitch: guard,
+  });
+}
+
 async function switchTargetModel(target, {
-  getModels, getModel, setModel, isAvailable, isActive, signal, abort, state,
+  getModels, getModel, setModel, isAvailable, isActive, signal, abort, state, eligibleAfterSwitch,
 }) {
   const active = () => !signal?.aborted && isActive();
   if (!active()) return { status: 'skipped' };
@@ -37,7 +49,10 @@ async function switchTargetModel(target, {
   } catch { throw new RoutingError('ROUTER_MODEL_UNAVAILABLE'); }
   if (!active()) return { status: 'skipped' };
   const outcome = { ...target, provider: model.provider, model: model.id };
-  if (sameModel(getModel(), model)) return { ...outcome, status: 'unchanged' };
+  if (sameModel(getModel(), model)) {
+    if (eligibleAfterSwitch && !eligibleAfterSwitch(getModel())) throw new RoutingError('ROUTER_MODEL_UNAVAILABLE');
+    return { ...outcome, status: 'unchanged' };
+  }
   // Model selection can await authentication. If cancellation/settings changes arrive meanwhile,
   // undo only our own selection; never replace a newer manual selection with the old model.
   state.restoreModel = getModel();
@@ -50,7 +65,7 @@ async function switchTargetModel(target, {
   } finally {
     state.switchingTo = null;
   }
-  if (!active() || !switched || !sameModel(getModel(), model)) {
+  if (!active() || !switched || !sameModel(getModel(), model) || (eligibleAfterSwitch && !eligibleAfterSwitch(getModel()))) {
     if (sameModel(getModel(), model)) {
       const previous = state.restoreModel;
       state.switchingTo = previous;
