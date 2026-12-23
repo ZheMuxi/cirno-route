@@ -118,10 +118,11 @@ function pick(job, models, book, preference, loads, rotation, excluded = new Set
   const chosen = rec.candidates.find(c => c.candidate_id === rec.routing.recommended_candidate_id);
   if (!chosen) fail('TEAM_NO_SUITABLE_MODEL');
   job.tie = rec.routing.tie_count > 1 ? rec.routing : undefined;
+  job.selection = { reason:rec.routing.reason, tie_count:rec.routing.tie_count };
   return live.get(JSON.stringify([chosen.provider, chosen.model]));
 }
 
-async function generate(model, packet, ctx, signal, onOutcome) {
+async function generate(model, packet, ctx, signal, onOutcome, observe) {
   const deadline = AbortSignal.timeout(120000);
   const combined = AbortSignal.any([signal, deadline]);
   let info;
@@ -138,9 +139,12 @@ async function generate(model, packet, ctx, signal, onOutcome) {
     if (deadline.aborted) fail(workerFailure(model,{ status:408 },undefined,onOutcome));
     if (reply?.provider !== model.provider || reply?.model !== model.id || (reply.api && reply.api !== model.api)
       || (reply.baseUrl && reply.baseUrl !== model.baseUrl)) fail('TEAM_IDENTITY_MISMATCH');
+    // The host may convert a privacy guard exception to an assistant error.
+    if (reply.stopReason === 'error' && /PRIVACY_[A-Z_]+/.test(reply.errorMessage ?? '')) {
+      throw new PrivacyError('PRIVACY_MODEL_BLOCKED');
+    }
+    if (reply.role === 'assistant') observe?.(reply);
     if (reply.stopReason === 'error') {
-      // The host may convert a privacy guard exception to an assistant error.
-      if (/PRIVACY_[A-Z_]+/.test(reply.errorMessage ?? '')) throw new PrivacyError('PRIVACY_MODEL_BLOCKED');
       fail(workerFailure(model,reply,info,onOutcome));
     }
     if (reply.stopReason !== 'stop') fail('TEAM_INCOMPLETE');
@@ -157,13 +161,14 @@ async function generate(model, packet, ctx, signal, onOutcome) {
 
 export class TeamTurn {
   constructor({ coordinator, preference, score, models, prices, available, eligible, guard, notify, sessionId, runWorker,
-    selectPreference, preferenceScope, recordPreference, onOutcome, rotation = new ModelRotation() }) {
+    selectPreference, preferenceScope, recordPreference, recordOutcome, startAttempt, reviewAttempt, isScoreCurrent, onOutcome, rotation = new ModelRotation() }) {
     this.rotation = rotation;
     Object.assign(this, { coordinator: reference(coordinator), preference, score, models, prices, available, eligible,
-      guard, notify, sessionId, runWorker, selectPreference, preferenceScope, recordPreference, onOutcome });
+      guard, notify, sessionId, runWorker, selectPreference, preferenceScope, recordPreference, recordOutcome, startAttempt, reviewAttempt, isScoreCurrent, onOutcome });
     this.controller = new AbortController();
     this.jobs = new Map();
-    this.prefix = randomUUID().slice(0, 8);
+    this.runId = randomUUID();
+    this.prefix = this.runId.slice(0, 8);
     this.busy = false;
     this.scoring = Promise.resolve();
   }
@@ -220,12 +225,37 @@ export class TeamTurn {
       score: () => scored ??= this.classifyJob(job, input) };
     return input;
   }
+  scoreCurrent(job) {
+    if (!job.result || !this.isScoreCurrent) return true;
+    try { return this.isScoreCurrent(job.result) === true; }
+    catch { return false; }
+  }
+  requireCurrentScore(job) {
+    if (!this.scoreCurrent(job)) fail('TEAM_SCORE_STALE');
+  }
+  attemptId(job) {
+    return `${this.runId}/${job.id}/${job.revision}/${job.revisionAttempts}`;
+  }
+  recordJobOutcome(job, ctx, reward) {
+    try { this.reviewAttempt?.(this.attemptId(job),reward); } catch { /* Optional local statistics. */ }
+    if (!this.recordOutcome || !job.result || !this.scoreCurrent(job)
+      || job.dependencies.some(id => this.jobs.get(id)?.state !== 'accepted')) return;
+    try {
+      this.recordOutcome({ result: job.result, model: reference(job.model), ctx, mode: job.mode, reward,
+        id: this.attemptId(job) });
+    } catch { /* Learning failures must not interfere with the review. */ }
+  }
   classifyJob(job, { task, ctx, signal, getModels, role }) {
     // Two independent dispatches that both lose a preferred model share the classifier.
     const scored = this.scoring.then(async () => {
       this.check(ctx, signal);
-      job.result ??= await this.score(task, ctx, signal, getModels, role);
+      if (job.result == null) {
+        const started = performance.now();
+        job.result = await this.score(task, ctx, signal, getModels, role);
+        job.classificationMs = performance.now() - started;
+      }
       this.check(ctx, signal);
+      this.requireCurrentScore(job);
       return job.result;
     });
     this.scoring = scored.catch(() => {});
@@ -295,6 +325,7 @@ export class TeamTurn {
         if (!job.dependencies.length) job.selectionScope = this.preferenceScope?.(routing);
         const selection = !job.dependencies.length && await this.selectPreference?.(routing);
         this.check(ctx, signal);
+        this.requireCurrentScore(job);
         job.preferenceHit = !!selection;
         const selected = selection?.model && routing.getModels().find(model => binding(model) === binding(selection.model));
         if (selected && selection.isCurrent?.(selected) !== false) {
@@ -307,6 +338,7 @@ export class TeamTurn {
         }
         loads.set(identity(job.model), (loads.get(identity(job.model)) ?? 0) + 1);
       }
+      for (const job of prepared) this.requireCurrentScore(job);
       for (const job of prepared) this.jobs.set(job.id, job);
       const roster = prepared.map(j => this.jobStatus(j));
       this.notify(ctx, '路由器已分工：' + roster.map(j => j.role + ' → ' + j.model).join('；'));
@@ -330,6 +362,7 @@ export class TeamTurn {
         if ((item.feedback !== undefined || item.reassign !== undefined) && !legacyFeedback) fail('TEAM_INVALID_DISPATCH');
         if (!['assigned', 'rework'].includes(j.state) && !legacyFeedback) fail('TEAM_ALREADY_DISPATCHED');
         if (j.dependencies.some(id => this.jobs.get(id)?.state !== 'accepted')) fail('TEAM_DEPENDENCY_PENDING');
+        this.requireCurrentScore(j);
         return j;
       });
       this.check(ctx, signal, items);
@@ -366,6 +399,7 @@ export class TeamTurn {
         if (!acceptanceEvidence(job)) fail('TEAM_ACCEPTANCE_EVIDENCE_MISSING');
         job.verification = reason;
         job.state = 'accepted';
+        this.recordJobOutcome(job, ctx, 1);
         const observation = job.preferenceObservation;
         job.preferenceObservation = undefined;
         if (observation) {
@@ -377,9 +411,11 @@ export class TeamTurn {
       } else if (item.action === 'rework') {
         if (!['reported', 'failed', 'blocked', 'accepted', 'stale'].includes(job.state)) fail('TEAM_INVALID_REVIEW');
         if (!reopening && job.revisionAttempts >= MAX_ATTEMPTS) fail('TEAM_ATTEMPT_LIMIT');
+        const reported = job.state === 'reported';
         job.feedback = reason;
         job.reassign = !!item.reassign;
         job.state = 'rework';
+        if (reported) this.recordJobOutcome(job, ctx, 0);
       } else {
         if (!['assigned', 'reported', 'rework', 'failed', 'accepted', 'stale'].includes(job.state)) fail('TEAM_INVALID_REVIEW');
         job.blocker = reason;
@@ -432,6 +468,7 @@ export class TeamTurn {
       job.selectedPreference = undefined;
       while (job.revisionAttempts < MAX_ATTEMPTS) {
         this.check(ctx, signal, packet);
+        this.requireCurrentScore(job);
         const assignedBinding = binding(job.model);
         let model;
         if (selection && !alternative && !feedback && !job.context) {
@@ -446,12 +483,16 @@ export class TeamTurn {
             if (!available) job.used.add(identity(job.model));
           }
         }
+        const preferenceHit = !!model;
         if (!model) {
           if (!job.result) await routing.score();
-          const qualified = () => routing.getModels().filter(m => {
-            const row = job.result.candidates.find(r => r.provider === m.provider && r.model === m.id);
-            return suitable(job.result, row) && (!this.eligible || this.eligible(m, row, job));
-          });
+          const qualified = () => {
+            this.requireCurrentScore(job);
+            return routing.getModels().filter(m => {
+              const row = job.result.candidates.find(r => r.provider === m.provider && r.model === m.id);
+              return suitable(job.result, row) && (!this.eligible || this.eligible(m, row, job));
+            });
+          };
           model = !job.preferredAssignment && !alternative && qualified().find(m => binding(m) === assignedBinding);
           if (!model) model = pick(job, qualified(), this.prices(ctx), this.preference, this.loads(), this.rotation, job.used);
           let expected = binding(model);
@@ -466,6 +507,7 @@ export class TeamTurn {
           if (!model) fail('TEAM_MODEL_UNAVAILABLE');
           job.preferredAssignment = false;
         }
+        this.requireCurrentScore(job);
         job.model = reference(model);
         this.rotation.record(job.tie);
         job.tie = undefined;
@@ -474,15 +516,28 @@ export class TeamTurn {
         job.revisionAttempts++;
         this.notify(ctx, job.role + (job.attempts.length === 1 ? ' 开始：' : ' 再次派发：') + label(model));
         let observing = true;
+        let status = 'failed';
+        let observer;
+        const classificationMs = job.classificationMs ?? null;
+        job.classificationMs = undefined;
+        try {
+          observer = this.startAttempt?.({ id: this.attemptId(job), model: reference(model), mode: job.mode,
+            result: job.result, preferenceHit, classificationMs, routing:preferenceHit ? undefined : job.selection });
+        } catch { /* Metrics failures must not interfere with execution. */ }
+        const observe = reply => {
+          if (!observing) return;
+          try { observer?.message?.(reply); } catch { /* Metrics are optional. */ }
+        };
         try {
           const result = this.runWorker
             ? await this.runWorker(model, packet, ctx, signal, {
+              observe,
               onProgress: (event, count) => {
                 if (observing && !signal.aborted && ['request', 'tool'].includes(event)
                   && Number.isSafeInteger(count) && count >= 0 && count <= MAX_PROGRESS) job.progress = { event, count };
               },
               markSideEffect: () => { if (observing) job.mayHaveWritten = true; },
-            }) : { report: await generate(model, packet, ctx, signal, result => this.onOutcome?.(model,result)) };
+            }) : { report: await generate(model, packet, ctx, signal, result => this.onOutcome?.(model,result), observe) };
           job.mayHaveWritten ||= result?.mayHaveWritten === true;
           const evidence = runtimeEvidence(result?.evidence, job.checks);
           if (evidence === null) fail('TEAM_EVIDENCE_LIMIT');
@@ -496,8 +551,10 @@ export class TeamTurn {
           job.preferenceObservation = !!this.recordPreference && !job.preferenceHit && job.revision === 1
             && job.attempts.length === 1 && !feedback && !job.context && !job.dependencies.length;
           this.notify(ctx, job.role + ' 已汇报：' + label(model));
+          status = 'reported';
           return { ...this.jobStatus(job), report: job.report, evidence };
         } catch (e) {
+          if (e instanceof PrivacyError || e?.code === 'TEAM_CANCELLED' || signal.aborted) status = 'cancelled';
           job.mayHaveWritten ||= e?.mayHaveWritten === true;
           if (!signal.aborted && e?.code === 'TEAM_PROVIDER_TEMPORARY' && job.revisionAttempts === 1
             && !job.mayHaveWritten) {
@@ -506,6 +563,7 @@ export class TeamTurn {
           throw e;
         } finally {
           observing = false;
+          try { observer?.end?.(status); } catch { /* Metrics are optional. */ }
         }
       }
       fail('TEAM_ATTEMPT_LIMIT');

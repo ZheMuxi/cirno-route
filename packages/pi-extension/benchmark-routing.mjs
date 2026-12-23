@@ -136,9 +136,9 @@ export class BoardRouting {
     }).catch(() => {});
     return request;
   }
-  start() {
+  start({ sync = true } = {}) {
     if (this.shutdown.signal.aborted) this.shutdown = new AbortController();
-    return this.refresh('due');
+    return sync ? this.refresh('due') : Promise.resolve();
   }
   async close() {
     this.shutdown.abort();
@@ -164,8 +164,17 @@ export class BoardRouting {
     this.revision++;
     return result;
   }
+  modelIdentity(m, effortOptions, today = new Date().toISOString().slice(0, 10)) {
+    const override = this.config.models?.[m.provider + '/' + m.id] ?? {};
+    const alias = override.canonical && (override.valid_until === undefined || today <= override.valid_until)
+      && (override.alias_api === undefined || override.alias_api === m.api)
+      && (override.alias_base_url === undefined || override.alias_base_url === m.baseUrl);
+    return { endpoint:endpointId(m), ...benchmarkEffort(m, effortOptions),
+      ...(alias ? {canonical:override.canonical} : {}),
+      ...(override.environment && (!override.canonical || alias) ? {environment:override.environment} : {}) };
+  }
   async score(cfg, text, { signal, images, getModels, activeTools = [], thinking, currentModel, thinkingSettings,
-    worker, coordinator, onProgress }) {
+    worker, coordinator, onProgress, learningMode = 'off' }) {
     if (!text?.trim() || Buffer.byteLength(text) > 10000) fail(text?.trim() ? 'CONTEXT_TOO_LARGE' : 'EMPTY_TASK');
     const started = performance.now();
     const live = getModels().filter(m => m && (!m.type || m.type === 'chat') && m.api !== 'pi-virtual'
@@ -202,20 +211,17 @@ export class BoardRouting {
     const today = new Date().toISOString().slice(0, 10);
     const models = catalog.map(c => {
       const m = live.find(m => m.provider === c.provider && m.id === c.model);
-      const override = this.config.models?.[c.provider + '/' + c.model] ?? {};
       const table = this.capabilities.effective(m, { worker, activeTools, contextTokens:needs.context_tokens });
       tables.set(c.candidate_id, table);
-      const alias = override.canonical && (override.valid_until === undefined || today <= override.valid_until)
-        && (override.alias_api === undefined || override.alias_api === m.api)
-        && (override.alias_base_url === undefined || override.alias_base_url === m.baseUrl);
       return { candidate_id:c.candidate_id, provider:c.provider, model:c.model,
-        hard:hardFlags(table), endpoint:endpointId(m), ...benchmarkEffort(m, { worker, thinking, currentModel, thinkingSettings }),
-        web_via_tools:required.has('web') && !this.capabilities.nativeWeb(m),
-        ...(alias ? {canonical:override.canonical} : {}),
-        ...(override.environment && (!override.canonical || alias) ? {environment:override.environment} : {}) };
+        hard:hardFlags(table), ...this.modelIdentity(m, { worker, thinking, currentModel, thinkingSettings }, today),
+        web_via_tools:required.has('web') && !this.capabilities.nativeWeb(m) };
     });
-    onProgress?.('读取本地榜单并核对任务所需分项…');
-    const firstSync = this.refreshing;
+    // The profile and eligibility checks are common to all strategies. Local
+    // learning must not wait for a refresh or launch a score/search worker.
+    const learning = learningMode !== 'off';
+    const firstSync = !learning && this.refreshing;
+    if (!learning) onProgress?.('读取本地榜单并核对任务所需分项…');
     if (firstSync) {
       try {
         if (!(await this.initialStatus).sources.some(s => s.enabled && s.version)) {
@@ -227,6 +233,51 @@ export class BoardRouting {
       }
     }
     signal?.throwIfAborted();
+    if (learning) {
+      const candidates = models.map(m => {
+        const requirements = new Set(required);
+        if (m.web_via_tools) requirements.add('tools');
+        return enforceCapabilities({
+          candidate_id:m.candidate_id, provider:m.provider, model:m.model, endpoint:m.endpoint,
+          effort:m.effort, effort_mode:m.effort_mode, canonical:m.canonical,
+          context_tokens:needs.context_tokens, evidence_ids:[], quality_level:null, coverage:0,
+          hard_ok:task.input_status === 'ready', basis:'unknown',
+        }, tables.get(m.candidate_id), [...requirements]);
+      });
+      const eligible = new Set(candidates.filter(c => c.hard_ok).map(c => c.candidate_id));
+      const result = {
+        source:'gemma', score_scale:10, status:eligible.size ? 'ok' : 'abstain',
+        ...task, candidates, boards:[], task_sha256:key, reason_codes:[],
+      };
+      if (learningMode === 'hybrid' && eligible.size) {
+        try {
+          // Dedicated method: an older worker must not interpret this as online research.
+          const cached = await this.backend.request('board_snapshot', {
+            needs:task, models:models.filter(m => eligible.has(m.candidate_id)),
+          }, { signal, onProgress });
+          if (cached?.score_scale !== 10 || !Array.isArray(cached.candidates)) fail('INVALID_BENCHMARK_RESULT');
+          result.boards = Array.isArray(cached.boards) ? cached.boards.filter(b => b && typeof b === 'object') : [];
+          for (const c of candidates) {
+            if (!c.hard_ok) continue;
+            const matches = cached.candidates.filter(r => r?.candidate_id === c.candidate_id
+              && r.provider === c.provider && r.model === c.model);
+            const r = matches[0];
+            if (matches.length !== 1 || r.hard_ok !== true || !Array.isArray(r.evidence_ids) || !r.evidence_ids.length
+              || !r.evidence_ids.every(id => typeof id === 'string' && id.trim())
+              || (r.basis === 'reference' && !['effort','task'].includes(r.match_reason))
+              || !['measured','partial','reference'].includes(r.basis)
+              || !Number.isFinite(r.quality_level) || r.quality_level < 0 || r.quality_level > 10
+              || !Number.isFinite(r.coverage) || r.coverage <= 0 || r.coverage > 1) continue;
+            c.prior = { score:r.quality_level, coverage:r.coverage, basis:r.basis, ids:r.evidence_ids };
+          }
+        } catch {
+          signal?.throwIfAborted();
+          result.reason_codes.push('LOCAL_SNAPSHOT_UNAVAILABLE');
+        }
+      }
+      result.latency_ms = Math.round(performance.now() - started);
+      return result;
+    }
     const result = await this.backend.request('board_score', { needs:task, models }, { signal, onProgress });
     if (result?.score_scale !== 10 || !Array.isArray(result.candidates)) fail('INVALID_BENCHMARK_RESULT');
     const candidates = [];

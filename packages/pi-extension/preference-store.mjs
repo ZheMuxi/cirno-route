@@ -211,7 +211,7 @@ export function registerPreferenceCommand(pi, store, { notice, onChange, availab
     handler: async (args, ctx) => {
       const option = args.trim().toLowerCase() || 'status';
       if (!['status', 'on', 'off', 'clear'].includes(option)) {
-        show('用法：/bakaprefs status | on | off | clear', ctx);
+        show('用法：/baka prefs status | on | off | clear', ctx);
         return;
       }
       if (!store?.status().configured) { show('模型偏好学习未配置。', ctx); return; }
@@ -225,7 +225,7 @@ export function registerPreferenceCommand(pi, store, { notice, onChange, availab
         show(`模型偏好学习：${status.enabled ? '开' : '关'}；${status.observations} 条记录。` + (status.enabled ? availability?.(ctx) ?? '' : ''), ctx);
       } catch (error) {
         const message = error?.code === 'PREFERENCES_FILE_INVALID'
-          ? '模型偏好记录不可读取。可用 /bakaprefs clear 重置记录。'
+          ? '模型偏好记录不可读取。可用 /baka prefs clear 重置记录。'
           : '模型偏好设置暂时不可更新。';
         show(message, ctx);
       }

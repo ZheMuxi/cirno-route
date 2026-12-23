@@ -8,13 +8,18 @@ import { classify, ClassifierError, formatResult, readConfig } from './core.mjs'
 import { LocalBackend } from './local-backend.mjs';
 import { classifyCatalog, eligibleCatalog, formatResearch, resilientResearch } from './catalog.mjs';
 import { HardCapabilities, capabilitySummary, checkedAt, enforceCapabilities, endpointId } from './hard-capabilities.mjs';
-import { ModelRotation, PricePreference, PricingError, PRICE_MODES, priceMode, recommend, resolvePrice } from './pricing.mjs';
+import { COST_ESTIMATES, modelCost, routingExplanation, ModelRotation, PricePreference, PricingError, PRICE_MODES, priceMode, recommend, resolvePrice } from './pricing.mjs';
 import { loadEffectivePrices, syncResearchPrices } from './pricing-sync.mjs';
 import { buildPricingContext } from './pricing-context.mjs';
 import { RoutingError, sameModel, switchRecommendedModel, switchHabitModel, switchPreferredModel } from './routing.mjs';
 import { PreferenceStore, registerPreferenceCommand } from './preference-store.mjs';
 import { preferenceId, preferenceCandidates, buildPreferenceScope, PreferenceApprovals } from './preference-routing.mjs';
 import { SemanticBackend } from './semantic-backend.mjs';
+import { OnlineRouting, jsonContract, jsonReward } from './online-routing.mjs';
+import { askRating, canAsk } from './feedback.mjs';
+import { createSettingsMenu } from './settings-menu.mjs';
+import { DecisionHistory, DecisionTrace } from './decision-history.mjs';
+import { showStatistics } from './decision-ui.mjs';
 import { HabitStore, HabitError, hash, habitScope, manualTaskProfile, validProfile, TAXONOMY } from './habits.mjs';
 import { createPrivacyGuard } from './privacy.mjs';
 import { PrivacyError } from './privacy-policy.mjs';
@@ -43,10 +48,11 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   habitServices?: { store: HabitStore; semantic: SemanticBackend; manualProfile?: typeof manualTaskProfile },
   boardAdmin?: LocalBackend) {
   const boards = cfg.leaderboards ? new BoardRouting(cfg.leaderboards, backend, boardAdmin ?? backend) : null;
+  const profiler = boards ?? (cfg.online_learning ? new BoardRouting({}, backend, backend) : null);
   let lastMatchSummary = '';
   const startRotations = () => ({ ordinary:new ModelRotation(), coordinator:new ModelRotation(), worker:new ModelRotation() });
   let rotations = startRotations();
-  const capabilities = boards?.capabilities ?? new HardCapabilities();
+  const capabilities = profiler?.capabilities ?? new HardCapabilities();
   let evidenceRevision = capabilities.revision;
   let automatic = false;
   let superMode = false;
@@ -78,9 +84,44 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   let routeState: { restoreModel: ExtensionContext['model']; switchingTo: ExtensionContext['model'] | null } | null = null;
   const active = new Set<AbortController>();
   const pricePreference = new PricePreference(cfg.price_preference_file, cfg.price_preference);
+  const semantic = habitServices?.semantic ?? new SemanticBackend(
+    fileURLToPath(new URL('../..', import.meta.url)), cfg.habits?.cache);
+  const online = cfg.online_learning ? new OnlineRouting(cfg.online_learning, semantic) : null;
+  const history = cfg.decision_history ? new DecisionHistory(cfg.decision_history) : null;
+  let decision: DecisionTrace | null = null;
+  let historyWarning = false;
+  function track(ctx:ExtensionContext, action:() => void) {
+    if (!history) return;
+    try { action(); }
+    catch {
+      decision = null;
+      if (!historyWarning) {
+        historyWarning = true;
+        habitNotice('本轮统计不可用，回答和学习不受影响。请检查统计数据库及目录权限。',ctx,true);
+      }
+    }
+  }
+  function beginDecision(ctx:ExtensionContext, role:string, manualProfile?:ReturnType<typeof manualTaskProfile>) {
+    if (!history) return;
+    track(ctx, () => {
+      if (privacy.restricted(ctx)) return;
+      decision = history.begin(role,pricePreference.get(),online?.status().mode);
+      if (role === 'fixed') decision?.fixed(ctx.model,manualProfile);
+    });
+  }
+  type Feedback = NonNullable<ReturnType<OnlineRouting['ticket']>>;
+  type Fixed = NonNullable<ReturnType<OnlineRouting['fixedTicket']>>;
+  type Observation = { epoch:number; json:boolean; completed:boolean; failed:boolean; formatReward?:number }
+    & ({ ticket:Feedback; fixed?:undefined } | { ticket:Fixed; fixed:{ text:string; profile?:any; embedding?:number[] } });
+  let pendingOnline: Observation | null = null;
+  let lastOnline: Feedback | null = null;
+  let ratingController: AbortController | undefined;
+  let dialogOpen = false;
+  pi.on('ui_prompt_start', () => { dialogOpen = true; });
+  pi.on('ui_prompt_end', () => { dialogOpen = false; });
   const habits = process.env.CIRNO_HABITS === '0' ? null : habitServices ?? (cfg.habits ? {
     store: new HabitStore(cfg.habits),
-    semantic: new SemanticBackend(fileURLToPath(new URL('../..', import.meta.url)), cfg.habits.cache),
+    semantic,
   } : null);
   let manualModel: ExtensionContext['model'] | null = null;
   const preferences = cfg.preferences && process.env.CIRNO_HABITS !== '0' ? new PreferenceStore(cfg.preferences) : null;
@@ -123,8 +164,13 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     provider: string; model: string; epoch: number; embedding?: number[] } | null = null;
   // Store only derived vectors/labels in this process; never task text or a cached model choice.
   const verifiedTasks = new Map<string, { vector: number[]; profile: any; groupKey: string }>();
-  const privacy = createPrivacyGuard(pi, cfg, { onChange: () => {
+  const menu = createSettingsMenu(pi, { notice:habitNotice, pendingRating:() => lastOnline,
+    title:() => 'CirnoRoute · ' + modeLabel() + ' · ' + PRICE_MODES[pricePreference.get()] });
+  const privacy = createPrivacyGuard(pi, cfg, { commands:menu, onChange: () => {
+    decision = null;
+    ratingController?.abort();
     closeTeam(true);
+    pendingOnline = lastOnline = null; online?.reset();
     approvals.clear(); pendingPreference = null;
     routeEpoch++; pendingUse = null; manualModel = null;
     verifiedTasks.clear();
@@ -166,10 +212,10 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   function preferencesEnabled(ctx: ExtensionContext) {
     return !!boards && !!preferences?.status().enabled && (!habits || learningEnabled(ctx));
   }
-  registerPreferenceCommand(pi, preferences, {
+  registerPreferenceCommand(menu, preferences, {
     notice: habitNotice,
     availability: ctx => !boards ? '当前配置未启用榜单资格核验。'
-      : habits && !learningEnabled(ctx) ? '习惯总开关已关闭，使用 /bakahabits on 恢复。' : '',
+      : habits && !learningEnabled(ctx) ? '习惯总开关已关闭，可在 /baka 的习惯与偏好中恢复。' : '',
     onChange() {
       routeEpoch++;
       pendingPreference = null; pendingUse = null; manualModel = null;
@@ -197,7 +243,17 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     const model = models.find(m => preferenceId(m) === hit.modelId);
     if (!model) return null;
     // An unobserved wording must establish its own requirements, even for a strong prediction.
-    if (!approvals.get(task, scope)?.has(hit.modelId)) await score();
+    if (online && online.status().mode !== 'off') {
+      // A cached choice cannot bypass current hard requirements or override
+      // negative feedback. At equal quality and cost keep the user's preference.
+      const result = await score();
+      const ranked = recommend(result, effectivePrices(ctx), pricePreference.get(), new Date(), { rotation });
+      if (ranked.routing.reason === 'BOUNDED_CONTEXT_TRIAL') return null;
+      const chosen = ranked.candidates.find(r => r.candidate_id === ranked.routing.recommended_candidate_id);
+      const preferred = ranked.candidates.find(r => r.endpoint === endpointId(model));
+      if (!chosen || !preferred || !preferred.hard_ok || preferred.quality_level !== chosen.quality_level
+        || modelCost(preferred) !== modelCost(chosen) || preferred.online?.rejected) return null;
+    } else if (!approvals.get(task, scope)?.has(hit.modelId)) await score();
     const isCurrent = (candidate: ActiveModel) => {
       if (signal.aborted || !preferencesEnabled(ctx) || !sameModel(model, candidate)) return false;
       try {
@@ -266,14 +322,27 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   }
   async function scoreTask(text: string, ctx: ExtensionContext, { signal, getModels, limitConfigured,
     images = false, includeTaskProfile = false, worker = false, coordinator = false,
-    activeTools = pi.getActiveTools?.() ?? [], onProgress }) {
-    if (boards) {
-      const result = await boards.score(cfg, text, {signal, images, worker, coordinator, onProgress,
+    workerMode = 'report', embedding = undefined, activeTools = pi.getActiveTools?.() ?? [], onProgress }) {
+    const state = online?.status();
+    const learning = state && state.mode !== 'off';
+    if (profiler && (boards || learning)) {
+      const result = await profiler.score(cfg, text, {signal, images, worker, coordinator, onProgress,
+        learningMode:state?.mode ?? 'off',
         activeTools, thinking: pi.getThinkingLevel?.(), currentModel: ctx.model, thinkingSettings: pi.getSettings?.(),
         getModels: () => getModels().filter(m => health.isAvailable(m)
           && (!ctx.scopedModels?.length || ctx.scopedModels.some(s => binding(s.model) === binding(m))))});
+      if (learning) {
+        await online!.score(result, text, state, { signal, onProgress, embedding,
+          restricted:privacy.restricted(ctx), role:worker ? 'worker:' + workerMode : coordinator ? 'coordinator' : 'ordinary' });
+        if (history && !worker && !coordinator && !privacy.restricted(ctx) && result.input_status === 'ready') {
+          result[COST_ESTIMATES] = history.costEstimates(result.task_profile, 'ordinary', result.candidates);
+        }
+        if (!online!.current(result)) throw new RoutingError('LEARNING_SETTINGS_CHANGED');
+        if (result.online.warning) habitNotice('本地学习暂不可用，按中性分或本地快照选模，本轮不更新异常项。', ctx, true);
+      }
       if (!signal?.aborted && result.input_status === 'ready') {
-        lastMatchSummary = formatMatchSummary(result.candidates, worker ? '工作模型' : coordinator ? '统筹' : '普通');
+        lastMatchSummary = learning ? 'LinUCB · 通过硬性筛选 ' + result.candidates.filter(c => c.hard_ok).length
+          + '/' + result.candidates.length : formatMatchSummary(result.candidates, worker ? '工作模型' : coordinator ? '统筹' : '普通');
       }
       return result;
     }
@@ -316,10 +385,19 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     lastContinuation = '';
     stalledTeam = false;
     const workerRunId = randomUUID();
+    const trace = decision;
     const workerView = ({ ctx: current, getModels, role }) => preferenceView(current, getModels,
       'worker:' + role.mode, preference, workerTools(role.mode, pi.getActiveTools(), role.checks));
     team = new TeamTurn({ coordinator: ctx.model!, preference, sessionId: ctx.sessionManager?.getSessionId?.(),
       rotation:rotations.worker,
+      startAttempt:input => trace?.startAttempt(input),
+      reviewAttempt:(id,reward) => trace?.review(id,reward),
+      isScoreCurrent: result => !online || online.current(result),
+      recordOutcome: ({ result, model, ctx:current, id, reward }) => {
+        if (!online || !result.online || privacy.restricted(current) || current.signal?.aborted) return;
+        const ticket = online.ticket(result, model, id);
+        if (ticket) saveReward(ticket, reward, current,'review');
+      },
       guard: guardTeam, models: teamModels, prices: effectivePrices, notify: teamNotice,
       eligible: (model, row, role) => capabilities.stillEligible(model, row, { worker:true,
         activeTools:workerTools(role.mode, pi.getActiveTools(), role.checks) }),
@@ -352,7 +430,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
         const target = health.target(selected);
         return runTeamSession(selected, packet, current, signal, {
           ...options, activeTools: () => pi.getActiveTools(), privacyFile: cfg.privacy_file,
-          observe: reply => capabilities.observe(selected, reply),
+          observe: reply => { options.observe?.(reply); capabilities.observe(selected, reply); },
           onOutcome: result => checks.record(selected,turnTargets.get(endpointId(selected)) ?? target,result),
           guard(data) {
             guardTeam(current, data);
@@ -373,7 +451,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
           const input = { ctx: current, getModels, role };
           const initial = preferencesEnabled(current) ? workerView(input) : null;
           const revision = boards?.revision;
-          const result = await scoreTask(task, current, { signal, getModels, limitConfigured: true, worker:true, activeTools:tools,
+          const result = await scoreTask(task, current, { signal, getModels, limitConfigured: true, worker:true, workerMode:role.mode, activeTools:tools,
             onProgress: message => current.ui.setStatus(ENTRY, message) });
           if (initial && !signal.aborted && revision === boards?.revision && workerView(input).scope.namespace === initial.scope.namespace) {
             approvals.remember(task, initial.scope, result);
@@ -423,6 +501,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
         const live = getModels().find(m => binding(m) === binding(model));
         if (!live || !health.isAvailable(model)) return false;
         if (!scoredResult) return true;
+        if (online && !online.current(scoredResult)) return false;
         const row = scoredResult.candidates.find(c => c.provider === model.provider && c.model === model.id
           && (!c.endpoint || c.endpoint === endpointId(model)));
         const options = { activeTools:pi.getActiveTools?.() ?? [] };
@@ -447,17 +526,27 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       let preferredSwitchFailed = false;
       const target = coordinator ? '统筹以下任务：理解目标、按需要拆分和派工、核对各部分并整合交付；需要调用工具。\n用户任务：' + text : text;
       let scored;
+      let scope: string | undefined, embedding: number[] | undefined;
       const scores = () => scored ??= scoreTask(target, ctx, { signal, images, coordinator, includeTaskProfile: learn,
-        getModels, limitConfigured: restricted || coordinator, onProgress }).then(result => {
+        getModels, embedding, limitConfigured: restricted || coordinator, onProgress }).then(result => {
           scoredResult = result;
+          embedding ??= online?.embedding(result);
           if (initialView && !signal.aborted && epoch === routeEpoch && revision === boards?.revision
             && view().scope.namespace === initialView.scope.namespace) approvals.remember(text, initialView.scope, result);
           return result;
         });
-      function rememberSelection() {
+      function stageOutcome(model: ActiveModel) {
+        const ticket = online?.ticket(scoredResult, model);
+        pendingOnline = ticket ? { ticket, epoch, completed:false, failed:false,
+          json:!coordinator && jsonContract(text, scoredResult.task_profile) } : null;
+      }
+      function rememberSelection(source = 'router', options?:{ knownProfile?:unknown; routing?:unknown }) {
         if (showScores || !ctx.model || !routeOptions.isActive()) return;
         const original = { ...ctx.model };
         routedBinding = binding(original);
+        online?.selected(scoredResult, original, options?.routing);
+        stageOutcome(original);
+        track(ctx, () => decision?.select(original,scoredResult,source,options));
         // Keep only one recovery opportunity, for this user turn. Reuse scores
         // unless a cached preference/habit bypassed classification entirely.
         retryRoute = async failed => {
@@ -473,11 +562,13 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
               m.provider === row.provider && m.id === row.model && !sameModel(m,failed)
               && (!row.endpoint || endpointId(m) === row.endpoint) && health.isAvailable(m)));
             if (!sameModel(original,ctx.model) || !routeOptions.isActive()) return false;
-            const alternative = recommend({ ...previous, candidates },effectivePrices(ctx),mode, new Date(), { rotation });
+            const alternative = recommend({ ...previous, candidates },effectivePrices(ctx),mode, new Date(), { rotation,allowTrial:false });
             const outcome = await switchRecommendedModel(alternative,routeOptions);
             if (outcome.status === 'skipped' || !ctx.model || !privacy.enforce(ctx)) return false;
             routedBinding = binding(ctx.model);
             if (coordinator) { closeTeam(); guardTeam(ctx,undefined); beginTeam(ctx,mode); }
+            stageOutcome(ctx.model);
+            track(ctx, () => decision?.select(ctx.model,previous,'retry',{ routing:alternative.routing }));
             rotation.record(alternative.routing);
             teamNotice(ctx,'连接超时，本轮改用 ' + outcome.provider + '/' + outcome.model + '。');
             return true;
@@ -500,7 +591,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
             const outcome = await switchPreferredModel(selection, mode, routeOptions);
             if (outcome.status === 'skipped') return;
             if (coordinator) { guardTeam(ctx, undefined); beginTeam(ctx, mode); }
-            rememberSelection();
+            rememberSelection('preference');
             habitNotice(`本地偏好命中（${selection.kind === 'exact' ? '相同任务' : '相近任务'}，${selection.supports} 条支持）：${outcome.provider}/${outcome.model}。`, ctx);
             return;
           } catch (error) {
@@ -509,7 +600,6 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
           }
         }
       }
-      let scope: string | undefined, embedding: number[] | undefined;
       if (learn && habits) {
         // Temporary channel failures must not create a different learning scope.
         scope = habitScope(mode, prices, permittedModels());
@@ -527,8 +617,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
               } else verifiedTasks.delete(cacheKey);
             }
             if (!hit) {
-              const encoded = await habits.semantic.embed(text, { signal, onProgress });
-              embedding = encoded.vector;
+              embedding ??= (await habits.semantic.embed(text, { signal, onProgress })).vector;
               hit = habits.store.lookup(scope, embedding);
               if (!hit && canVerify) {
                 const candidate = habits.store.verificationCandidate(scope, embedding);
@@ -554,12 +643,13 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
             }
             // A price refresh or expiry during semantic verification invalidates
             // this habit's scope; classify against the current prices instead.
-            if (hit && boards) {
+            const scoredPolicy = boards || (online && online.status().mode !== 'off');
+            if (hit && scoredPolicy) {
               const ranked = recommend(await scores(), effectivePrices(ctx), mode, new Date(), { rotation }).routing;
-              if (hit.provider !== ranked.provider || hit.model !== ranked.model) hit = null;
-              else verification = '（已核对本轮榜单、硬性要求及价格）';
+              if (ranked.reason === 'BOUNDED_CONTEXT_TRIAL' || hit.provider !== ranked.provider || hit.model !== ranked.model) hit = null;
+              else verification = '（已核对本轮评分、硬性要求及价格）';
             }
-            if (hit && !boards && hit.profile?.requirements?.length) {
+            if (hit && !scoredPolicy && hit.profile?.requirements?.length) {
               const candidate = getModels().find(m => m.provider === hit.provider && m.id === hit.model);
               if (!candidate || !enforceCapabilities({}, capabilities.effective(candidate, {
                 activeTools:pi.getActiveTools?.() ?? [],
@@ -568,7 +658,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
             if (hit && scope === habitScope(mode, effectivePrices(ctx), permittedModels())) {
               const outcome = await switchHabitModel(hit, mode, routeOptions);
               if (outcome.status !== 'skipped') {
-                rememberSelection();
+                rememberSelection('habit',{ knownProfile:hit.profile });
                 habitNotice(`习惯命中${verification}：${TAXONOMY.kinds[hit.profile.kind]} → ${hit.provider}/${hit.model}（已累计 ${hit.count} 次）；${verification ? '不增加计数或样本。' : '本轮跳过 Gemma，不增加计数。'}`, ctx);
               }
               return;
@@ -622,18 +712,24 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
           guardTeam(ctx, undefined);
           beginTeam(ctx, mode);
         }
+        const trial = recommendation.routing.reason === 'BOUNDED_CONTEXT_TRIAL';
         if (outcome.status !== 'skipped') {
           rotation.record(recommendation.routing);
-          rememberSelection();
+          rememberSelection('router',{ routing:recommendation.routing });
+          if (trial)
+            habitNotice(routingExplanation(recommendation.routing) + '。',ctx);
         }
-        if (outcome.status !== 'skipped' && initialView && !preferredSwitchFailed && ctx.model
+        // A deliberate trial can receive feedback but should not reinforce
+        // the user's historical model choices just because it was scheduled.
+        const recordChoice = outcome.status !== 'skipped' && !trial;
+        if (recordChoice && initialView && !preferredSwitchFailed && ctx.model
           && approvals.qualified(result).includes(preferenceId(ctx.model))) {
           stagePreference(text, 'automatic', ctx, { ...ctx.model }, initialView, view);
         }
-        if (outcome.status !== 'skipped' && !light && learn && scope && validProfile(result.task_profile) && result.task_profile.reusable) {
+        if (recordChoice && !light && learn && scope && validProfile(result.task_profile) && result.task_profile.reusable) {
           pendingUse = { id: randomUUID(), source: 'gemma', text, profile: result.task_profile,
             scope, provider: outcome.provider, model: outcome.model, epoch, embedding };
-        } else if (outcome.status !== 'skipped' && !light && learn) {
+        } else if (recordChoice && !light && learn) {
           habitNotice('本轮类型或任务材料不适合复用，不计入习惯；回答模型仍按分类结果选择。', ctx);
         }
         if (ctx.mode === 'json' && outcome.status !== 'skipped') {
@@ -644,7 +740,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     } catch (error) {
       // A newer manual selection or toggle owns the turn; don't abort it for a stale route.
       if (!showScores && (!automatic || epoch !== routeEpoch)) return;
-      if (!showScores) { pendingUse = null; ctx.abort?.(); }
+      if (!showScores) { pendingUse = null; pendingOnline = null; ctx.abort?.(); }
       if (error instanceof PrivacyError) {
         if (showScores) display({ error: error.code }, ctx);
         else {
@@ -667,11 +763,112 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     description: '本地 Gemma 对任务的候选模型评分；只分类，不调用执行模型',
     handler: async (args, ctx) => { await run(args, ctx); },
   });
-  pi.registerCommand('bakaprice', {
-    description: '选择价格偏好：希望便宜 / 均衡 / 接受昂贵；/bakaprice status 查看当前档位',
+  function saveReward(ticket:Feedback, reward:number, ctx:ExtensionContext, source = 'human') {
+    try {
+      if (!online || privacy.restricted(ctx)) return false;
+      return online.reward(ticket, reward, source);
+    } catch {
+      habitNotice('本地学习记录写入失败，未改变本轮回答。请检查学习数据库及目录权限。', ctx, true);
+      return false;
+    }
+  }
+  function stageFixed(ctx:ExtensionContext, text:string, manual:boolean) {
+    if (!online || !profiler || !canAsk(ctx) || !ctx.model || !text?.trim()
+      || Buffer.byteLength(text) > 10000 || privacy.restricted(ctx)) return;
+    const ticket = online.fixedTicket(ctx.model, profiler.modelIdentity(ctx.model,
+      { thinking:pi.getThinkingLevel?.(), currentModel:ctx.model }));
+    if (ticket) pendingOnline = { ticket, epoch:routeEpoch, completed:false, failed:false, json:false,
+      fixed:{ text, profile:manual ? manualTaskProfile(text) : undefined } };
+  }
+  async function rateAnswer(use:Observation, ctx:ExtensionContext, interactive:boolean) {
+    const controller = new AbortController();
+    const signal = ctx.signal ? AbortSignal.any([controller.signal,ctx.signal]) : controller.signal;
+    const current = () => !signal.aborted && use.epoch === routeEpoch && ctx.model
+      && endpointId(ctx.model) === use.ticket.endpoint
+      && ctx.modelRegistry.getAvailable().some(m => sameModel(m, ctx.model))
+      && !privacy.restricted(ctx) && online?.status().generation === use.ticket.generation;
+    try {
+      if (!online || !current()) return;
+      if (!interactive || !canAsk(ctx)) {
+        if (use.fixed) return;
+        if (use.formatReward === undefined) lastOnline = use.ticket;
+        else if (saveReward(use.ticket, use.formatReward, ctx,'format')) return use.formatReward > 0.5 ? 'json_pass' : 'json_fail';
+        return;
+      }
+      if (dialogOpen) return;
+      ratingController = controller;
+      // Only the user's rating counts in the TUI. Skipping also suppresses the
+      // weak JSON-format heuristic, so an answer can never be credited twice.
+      const reward = await askRating(ctx, use.ticket.label, signal);
+      if (!current()) return;
+      if (reward === undefined) return 'skip';
+      const ticket = use.fixed ? await online.completeFixed(use.ticket, use.fixed, signal) : use.ticket;
+      if (!current()) return;
+      if (ticket) saveReward(ticket, reward, ctx);
+      else habitNotice('本轮无法生成任务向量，已跳过学习。', ctx, true);
+      return reward === 1 ? 'good' : reward === 0 ? 'bad' : 'partial';
+    } catch {
+      if (!signal.aborted) habitNotice('本轮评价未完成，已跳过学习。', ctx, true);
+    } finally {
+      if (ratingController === controller) ratingController = undefined;
+    }
+  }
+  function learningSummary() {
+    const state = online?.status();
+    if (!state) return '未配置在线学习。';
+    const info = state.mode === 'off' ? '关闭，恢复原有选模和联网策略'
+      : state.mode === 'hybrid' ? '混合，仅借用已有榜单快照' : '本地，不查榜、不联网补查';
+    return 'LinUCB · ' + info + (state.unavailable ? ' · SQLite 不可用，使用中性分'
+      : ' · ' + state.arms + ' 个模型及角色组合 · ' + state.updates + ' 条反馈')
+      + (state.mode === 'off' || state.unavailable ? '' : '\n策略 V3 · ' + (online?.trialInterval
+        ? '冷启动与负反馈探索 · 同类间隔 ' + online.trialInterval
+          + ' · 全局间隔 ' + (cfg.online_learning.global_trial_interval ?? 5)
+          + ' · 试用额外参考费用上限 $' + (cfg.online_learning.trial_max_extra_usd ?? 0.01)
+        : '已关闭主动探索'))
+      + (lastOnline ? '\n上轮可评价 ' + lastOnline.label + ' · /baka learn good 或 /baka learn bad' : '');
+  }
+  menu.registerCommand('bakastats', {
+    description:'查看本机学习统计和最近决策',
+    handler: async (args,ctx) => showStatistics(history?.store, args, ctx),
+  });
+  menu.registerCommand('bakalearn', {
+    description: '本地 LinUCB 学习：status 查看，good / bad 评价上轮，local / hybrid / off 切换，clear 清空。',
+    handler: async (args, ctx) => {
+      const option = args.trim().toLowerCase();
+      if (!online || !option || option === 'status') { habitNotice(learningSummary(), ctx); return; }
+      if (busy || team || pendingOnline || routedBinding || ratingController) {
+        habitNotice('请在本轮任务结束后操作本地学习。', ctx, true); return;
+      }
+      if (option === 'good' || option === 'bad') {
+        const ticket = lastOnline;
+        if (!ticket) { habitNotice('没有待评价的回答，本轮可能已记录或未满足学习条件。', ctx); return; }
+        if (saveReward(ticket, option === 'good' ? 1 : 0, ctx)) {
+          track(ctx,() => history?.rate(ticket,option));
+          lastOnline = null;
+          habitNotice('已记录 ' + ticket.label + (option === 'good' ? ' 的正反馈。' : ' 的负反馈。'), ctx);
+        } else habitNotice('未记录反馈。已清空、过期或受保护的回答不能用于学习。', ctx, true);
+        return;
+      }
+      if (!['local','hybrid','off','clear'].includes(option)) {
+        habitNotice('用法 /baka learn status | good | bad | local | hybrid | off | clear', ctx); return;
+      }
+      try {
+        online.configure(option === 'clear' ? { clear:true } : { mode:option });
+        routeEpoch++; pendingOnline = lastOnline = null;
+        approvals.clear(); verifiedTasks.clear(); lastMatchSummary = '';
+        if (boards && option !== 'clear') {
+          if (boards.refreshing) await boards.close();
+          void boards.start({ sync:option === 'off' }).catch(() => {});
+        }
+        habitNotice((option === 'clear' ? '已清空本地 LinUCB 记录。' : '') + learningSummary(), ctx);
+      } catch { habitNotice('学习设置未保存，请检查 SQLite 和数据库目录权限。', ctx, true); }
+    },
+  });
+  menu.registerCommand('bakaprice', {
+    description: '选择价格偏好',
     handler: async (args, ctx) => {
       const option = args.trim();
-      const usage = '/bakaprice 希望便宜 | 均衡 | 接受昂贵（也支持 cheap / balanced / premium）';
+      const usage = '/baka price 希望便宜 | 均衡 | 接受昂贵（也支持 cheap / balanced / premium）';
       const notify = (message: string, error = false) => {
         if (ctx.mode === 'tui' || ctx.mode === 'rpc') ctx.ui.notify(message, error ? 'error' : 'info');
         else process.stderr.write(JSON.stringify({ type: 'cirno-price-preference', message }) + '\n');
@@ -699,7 +896,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       }
     },
   });
-  pi.registerCommand('bakamodels', {
+  menu.registerCommand('bakamodels', {
     description: 'health 查看模型健康，health refresh 重新检查，capabilities 查看硬性能力，refresh 刷新榜单，import 导入官方快照，prices 更新 API 价格。',
     handler: async (args, ctx) => {
       if (['health','health refresh'].includes(args.trim())) {
@@ -724,17 +921,17 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
             status = await boards.import(match[1], resolve(ctx.cwd, input));
           } else if (option === 'refresh') status = await boards.refresh('refresh');
           else if (!option || option === 'status') status = await boards.status();
-          else { teamNotice(ctx, '用法 /bakamodels [status | health | health refresh | capabilities | refresh | prices | import 来源 文件路径]'); return; }
+          else { teamNotice(ctx, '用法 /baka models [status | health | health refresh | capabilities | refresh | prices | import 来源 文件路径]'); return; }
           const models = ctx.modelRegistry.getAvailable();
           const book = effectivePrices(ctx);
           const known = models.filter(m => resolvePrice(book, m.provider, m.id).status === 'known').length;
-          teamNotice(ctx, [formatBoards(status, !!boards.refreshing),
+          teamNotice(ctx, [online ? learningSummary() : '', formatBoards(status, !!boards.refreshing),
             '官方 API 参考价格 ' + known + '/' + models.length + ' 已知', lastMatchSummary].filter(Boolean).join('\n'));
         } catch (e) { teamNotice(ctx, '榜单操作未完成 ' + (e instanceof ClassifierError ? e.code : 'LEADERBOARD_UNAVAILABLE')); }
         return;
       }
       if (!['', 'refresh', ...(boards ? ['prices'] : [])].includes(args.trim())) {
-        ctx.ui.notify('用法：/bakamodels 或 /bakamodels refresh', 'info'); return;
+        ctx.ui.notify('用法：/baka models 或 /baka models refresh', 'info'); return;
       }
       if (busy) { ctx.ui.notify('分类器忙，请稍后重试。', 'info'); return; }
       busy = true;
@@ -770,13 +967,13 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       }
     },
   });
-  pi.registerCommand('bakarouter', {
+  menu.registerCommand('bakarouter', {
     description: '/bakarouter 开启自动路由；off 关闭；status 查看状态及失败模型冷却',
     handler: async (args, ctx) => {
       const option = args.trim();
       if (option === 'status') {
         const models = ctx.modelRegistry?.getAvailable() ?? [];
-        habitNotice(modeLabel() + '。\n' + checks.summary(models,true), ctx);
+        habitNotice(modeLabel() + '。\n' + (online ? learningSummary() + '\n' : '') + checks.summary(models,true), ctx);
         return;
       }
       if (!['', 'off'].includes(option)) {
@@ -797,7 +994,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       else process.stderr.write(JSON.stringify({ type: 'cirno-router-status', enabled: automatic, message }) + '\n');
     },
   });
-  pi.registerCommand('superbakarouter', {
+  menu.registerCommand('superbakarouter', {
     description: '开启协作路由：统筹派发、本地选模、各角色汇报；off 关闭，status 查看分工。',
     handler: async (args, ctx) => {
       const option = args.trim().toLowerCase();
@@ -836,14 +1033,14 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
         : '协作路由已关闭，后续使用当前模型；/bakarouter 可开启单模型路由。');
     },
   });
-  pi.registerCommand('bakahabits', {
+  menu.registerCommand('bakahabits', {
     description: '习惯路由：status / on / off / threshold 5 / prepare / clear',
     handler: async (args, ctx) => {
       if (!habits) { habitNotice('习惯功能未配置或已由 CIRNO_HABITS=0 禁用。', ctx); return; }
       const option = args.trim() || 'status';
       const threshold = /^threshold ([1-9]\d{0,3})$/.exec(option);
       if (!['status', 'on', 'off', 'prepare', 'clear'].includes(option) && !threshold) {
-        habitNotice('用法：/bakahabits status | on | off | threshold 5 | prepare | clear', ctx); return;
+        habitNotice('用法：/baka habits status | on | off | threshold 5 | prepare | clear', ctx); return;
       }
       if (busy && option === 'prepare') { habitNotice('分类器忙，请稍后重试。', ctx); return; }
       const controller = new AbortController(); active.add(controller);
@@ -863,12 +1060,17 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
         }
         const data = habits.store.read();
         const count = data.groups.reduce((n, g) => n + g.counts.reduce((s, c) => s + c.count, 0), 0);
-        habitNotice(`习惯学习：${data.enabled ? '开' : '关'}；门槛 ${data.threshold} 次；${data.groups.length} 个类型/价格范围，${count} 次成功使用。近邻 Gemma 核验：${cfg.habits?.verify_uncertain === false ? '关' : '开'}。命中不强化；/bakahabits off 恢复每次 Gemma 分类，clear 清空记录。`, ctx);
+        habitNotice(`习惯学习：${data.enabled ? '开' : '关'}；门槛 ${data.threshold} 次；${data.groups.length} 个类型/价格范围，${count} 次成功使用。近邻 Gemma 核验：${cfg.habits?.verify_uncertain === false ? '关' : '开'}。命中不强化。可在 /baka 的习惯与偏好中调整。`, ctx);
       } catch (error) { habitFailure(error, ctx); }
       finally { active.delete(controller); ctx.ui.setStatus(ENTRY, modeLabel()); }
     },
   });
   pi.on('session_start', async (_event, ctx) => {
+    decision = null; historyWarning = false;
+    ratingController?.abort();
+    dialogOpen = false;
+    pendingOnline = lastOnline = null;
+    online?.reset();
     lastMatchSummary = '';
     rotations = startRotations();
     closeTeam(); lastTeam = null;
@@ -902,11 +1104,14 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       });
     } catch { dispatchGuard = undefined; } // Registries without a Pi transport still have the selection checks.
     void checks.start(ctx.modelRegistry);
-    if (boards) void boards.start().catch(() => {});
+    if (boards) void boards.start({ sync:!online || online.status().mode === 'off' }).catch(() => {});
     if (ctx.mode === 'tui') ctx.ui.setStatus(ENTRY, modeLabel());
   });
   pi.on('before_agent_start', async (event, ctx) => {
+    decision = null;
+    ratingController?.abort();
     closeTeam();
+    pendingOnline = lastOnline = null;
     pendingUse = null; pendingPreference = null;
     snapshotModels(ctx);
     turnResult = undefined; responseMeta = undefined;
@@ -928,12 +1133,18 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       if (!TEAM_TOOLS.every(name => pi.getActiveTools().includes(name))) {
         ctx.abort(); reportError('TEAM_TOOLS_UNAVAILABLE', ctx, false); return;
       }
+      beginDecision(ctx,'coordinator');
       await run(event.prompt, ctx, !!event.images?.length, false);
       if (!team || !privacy.enforce(ctx)) { closeTeam(); ctx.abort(); }
       return;
     }
     // An explicit manual selection owns the next turn; when routing is off it remains the current choice.
     if (manualModel && automatic && !health.isAvailable(manualModel)) manualModel = null;
+    const manual = !!manualModel && sameModel(manualModel, ctx.model);
+    if (!automatic || (manual && (preferencesEnabled(ctx) || learningEnabled(ctx)))) {
+      stageFixed(ctx, event.prompt, manual);
+      beginDecision(ctx,'fixed',pendingOnline?.fixed?.profile);
+    } else beginDecision(ctx,'ordinary');
     if (manualModel && sameModel(manualModel, ctx.model) && preferencesEnabled(ctx)) {
       manualModel = null;
       if (privacy.enforce(ctx) && !event.images?.length && ctx.model) {
@@ -958,11 +1169,13 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       return;
     }
     if (automatic) await run(event.prompt, ctx, !!event.images?.length, false);
-    if (!privacy.enforce(ctx)) { pendingUse = null; pendingPreference = null; }
+    if (!privacy.enforce(ctx)) { pendingUse = null; pendingPreference = null; pendingOnline = null; }
   });
   pi.on('model_select', async (event) => {
     if (routeState && event.source === 'set' && sameModel(event.model, routeState.switchingTo)) return;
+    ratingController?.abort();
     closeTeam(true);
+    pendingOnline = lastOnline = null;
     routeEpoch++;
     verifiedTasks.clear();
     pendingUse = null;
@@ -972,6 +1185,12 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   });
   pi.on('agent_start', async (_event, ctx) => {
     displayedModel = null; responseMeta = undefined; snapshotModels(ctx);
+    if (decision) track(ctx, () => {
+      if (privacy.restricted(ctx)) { decision = null; return; }
+      let book;
+      try { book = effectivePrices(ctx); } catch { /* Preserve counts even if a price file is unavailable. */ }
+      decision?.start(book);
+    });
   });
   pi.on('tool_execution_start', async () => { turnHasOutput = true; });
   pi.on('message_update', async event => {
@@ -985,6 +1204,10 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       ...(result.retryAfterMs !== undefined ? {retryAfterMs:result.retryAfterMs} : {}) } : undefined;
   });
   pi.on('agent_end', async (event, ctx) => {
+    if (decision) track(ctx, () => {
+      if (privacy.restricted(ctx)) { decision = null; return; }
+      decision?.replies(event.messages,turnModels);
+    });
     for (const reply of event.messages) {
       if (reply.role !== 'assistant') continue;
       const matches = turnModels.filter(m => m.provider === reply.provider && m.id === reply.model);
@@ -999,6 +1222,18 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       result:health.outcome(sent[0],final,responseMeta) } : undefined;
     responseMeta = undefined;
     turnToolError ||= event.messages.some(m => m.role === 'toolResult' && m.isError);
+    if (pendingOnline) {
+      const use = pendingOnline;
+      const answers = event.messages.filter(m => m.role === 'assistant');
+      const text = final?.content?.filter(c => c.type === 'text').map(c => c.text).join('').trim();
+      use.completed = final?.stopReason === 'stop' && !!text;
+      if (use.epoch !== routeEpoch || ctx.signal?.aborted || turnToolError || sent.length !== 1
+        || endpointId(sent[0]) !== use.ticket.endpoint || event.messages.filter(m => m.role === 'user').length > 1
+        || answers.some(m => m.provider !== sent[0].provider || m.model !== sent[0].id
+          || ((m as any).baseUrl && (m as any).baseUrl !== sent[0].baseUrl)
+          || (m.api && m.api !== sent[0].api) || ['error','aborted','length'].includes(m.stopReason))) use.failed = true;
+      if (use.completed && use.json && text) use.formatReward = jsonReward(text);
+    }
     turnHasOutput ||= event.messages.some(m => m.role === 'toolResult' || (m.role === 'assistant'
       && (m.stopReason === 'toolUse' || m.content?.some(c => c.type === 'toolCall' || (c.type === 'text' && c.text.trim())))));
     if (pendingPreference) {
@@ -1026,6 +1261,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       const embedding = use.embedding ?? (await habits.semantic.embed(use.text, { signal,
         onProgress: message => ctx.ui.setStatus(ENTRY, message) })).vector;
       if (signal.aborted || use.epoch !== routeEpoch) return;
+      if (pendingOnline?.fixed?.text === use.text) pendingOnline.fixed.embedding = embedding;
       await habits.store.record({ ...use, embedding, taskHash: hash(use.text),
         shouldRecord: () => !signal.aborted && use.epoch === routeEpoch });
     } catch (error) {
@@ -1066,9 +1302,16 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
         '。使用 cirno_team_status 查看完整分工，检查依赖，派发可执行的工作，依据实际证据验收或返工。若确实需要用户决定、预算或材料，记录具体阻碍并汇报。' }] };
   });
   pi.on('agent_settled', async (event, ctx) => {
+    const trace = decision;
+    const observation = pendingOnline;
+    pendingOnline = null;
     const use = pendingPreference;
     pendingPreference = null;
     const teamComplete = !superMode || (!!team && !stalledTeam && team.status().jobs.every(job => job.state === 'accepted'));
+    const ordinary = !superMode;
+    const canRate = observation?.completed && !observation.failed && !event.aborted && teamComplete
+      && turnResult?.result?.kind === 'ready';
+    trace?.settle(event.aborted || !!ctx.signal?.aborted,turnResult?.result?.kind === 'ready',teamComplete && !turnToolError);
     if (use && preferences && teamComplete && use.completed && !use.failed) {
       const current = () => !event.aborted && !ctx.signal?.aborted && use.epoch === routeEpoch && use.current();
       await preferences.record({ ...use, shouldRecord: current });
@@ -1077,6 +1320,13 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     finishHealth(event.aborted || !!ctx.signal?.aborted);
     retryRoute = undefined; routedBinding = undefined;
     turnModels = []; turnTargets.clear();
+    const feedback = canRate && observation ? await rateAnswer(observation, ctx, ordinary) : undefined;
+    if (trace && decision === trace) {
+      decision = null;
+      track(ctx, () => {
+        if (!privacy.restricted(ctx)) history?.save(trace,feedback,lastOnline);
+      });
+    }
   });
   // Read the actual assistant message, so a model switched by another extension is not mislabeled.
   // message_end is a fallback for transports that omit model identity at message_start.
@@ -1093,6 +1343,11 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     else if (ctx.mode === 'print') process.stderr.write(label + '\n');
   });
   pi.on('session_shutdown', async () => {
+    decision = null;
+    history?.close();
+    ratingController?.abort();
+    pendingOnline = lastOnline = null;
+    online?.close();
     closeTeam(); superMode = false; lastTeam = null;
     automatic = false;
     routeEpoch++;
@@ -1103,6 +1358,6 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     privacy.close();
     dispatchGuard?.close(); dispatchGuard = undefined;
     retryRoute = undefined; routedBinding = undefined; turnResult = undefined;
-    await Promise.all([backend.close(), habits?.semantic.close(), boards?.close(), checks.close()]);
+    await Promise.all([backend.close(), semantic.close(), boards?.close(), checks.close()]);
   });
 }

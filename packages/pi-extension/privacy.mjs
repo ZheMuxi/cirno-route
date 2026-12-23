@@ -21,7 +21,7 @@ function strings(value, visit, seen = new Set()) {
   }
 }
 
-export function createPrivacyGuard(pi, cfg, { onChange = () => {} } = {}) {
+export function createPrivacyGuard(pi, cfg, { onChange = () => {}, commands = pi } = {}) {
   if (!cfg.privacy_file) return {
     start() {}, observe() { return false; }, restricted() { return false; },
     models(_ctx, models) { return models; }, enforce() { return true; }, close() {},
@@ -140,7 +140,7 @@ export function createPrivacyGuard(pi, cfg, { onChange = () => {} } = {}) {
     close() { transport?.close(); transport = undefined; transportRegistry = undefined; },
   };
 
-  pi.registerCommand('bakaprivacy', {
+  commands.registerCommand('bakaprivacy', {
     description: '文件保护：status / add 路径 / remove 路径 / trust 模型 / local 模型 / revoke 模型',
     handler: async (args, ctx) => {
       context = ctx;

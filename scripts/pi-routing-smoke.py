@@ -15,6 +15,21 @@ def valid_classification(result, price_mode):
         return False
     if result.get("score_scale") != 10:
         return len(result["candidates"]) == result.get("research", {}).get("total")
+    if result.get("pipeline_version") == "linucb-e5-task-profile-v1":
+        return (
+            routing.get("policy_version") == "linucb-price-v3"
+            and result.get("online", {}).get("mode") in ("local", "hybrid")
+            and not result["online"].get("warning")
+            and any(
+                row["provider"] == routing.get("provider")
+                and row["model"] == routing.get("model")
+                and row.get("hard_ok")
+                and row.get("basis") in ("cold", "learned", "transfer", "prior")
+                and 0 <= row["quality_level"] <= 10
+                and row.get("online", {}).get("count", -1) >= 0
+                for row in result["candidates"]
+            )
+        )
     return (
         result.get("pipeline_version") == "task-percentiles-v2"
         and routing.get("policy_version") == "benchmark-price-v2"
@@ -59,15 +74,15 @@ async def main():
             "--mode",
             "json",
             "-p",
-            "/bakaprice 希望便宜",
+            "/baka price 希望便宜",
             "/bakarouter",
             "/classify " + task,
             task,
-            "/bakaprice 接受昂贵",
+            "/baka price 接受昂贵",
             "/classify " + task,
             task,
             "/bakarouter off",
-            "/bakaprice 希望便宜",
+            "/baka price 希望便宜",
             task,
             "/classify " + task,
             task,

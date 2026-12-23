@@ -99,6 +99,31 @@ export function readConfig(file) {
   if (cfg.preferences && [resolve(file), cfg.classifier_token_file, cfg.gateway_token_file,
     cfg.pricing_file, cfg.researched_pricing_file, cfg.price_preference_file, cfg.privacy_file,
     cfg.habits?.file, cfg.habits?.cache].includes(cfg.preferences.file)) fail('INVALID_CONFIG');
+  if (cfg.online_learning !== undefined) {
+    const l = cfg.online_learning;
+    if (!['local','hybrid','off'].includes(l?.mode) || typeof l.file !== 'string' || !l.file.trim()
+      || (l.trial_interval !== undefined && l.trial_interval !== 0
+        && (!Number.isSafeInteger(l.trial_interval) || l.trial_interval < 2))
+      || (l.global_trial_interval !== undefined && l.global_trial_interval !== 0
+        && (!Number.isSafeInteger(l.global_trial_interval) || l.global_trial_interval < 2))
+      || [l.trial_max_extra_usd,l.trial_zero_max_usd].some(limit =>
+        limit !== undefined && (!Number.isFinite(limit) || limit < 0))
+      || (l.alpha !== undefined && (!Number.isFinite(l.alpha) || l.alpha < 0 || l.alpha > 1))) fail('INVALID_CONFIG');
+    l.file = resolve(dirname(file), l.file);
+    if ([resolve(file), cfg.classifier_token_file, cfg.gateway_token_file, cfg.pricing_file,
+      cfg.researched_pricing_file, cfg.price_preference_file, cfg.privacy_file,
+      cfg.habits?.file, cfg.habits?.cache, cfg.preferences?.file].includes(l.file)) fail('INVALID_CONFIG');
+  }
+  if (cfg.decision_history !== undefined) {
+    const h = cfg.decision_history;
+    if (typeof h?.enabled !== 'boolean' || typeof h.file !== 'string' || !h.file.trim()
+      || (h.limit !== undefined && (!Number.isSafeInteger(h.limit) || h.limit < 1 || h.limit > 5000))) fail('INVALID_CONFIG');
+    h.file = resolve(dirname(file), h.file);
+    if ([resolve(file), cfg.classifier_token_file, cfg.gateway_token_file, cfg.pricing_file,
+      cfg.researched_pricing_file, cfg.price_preference_file, cfg.privacy_file, cfg.habits?.file,
+      cfg.habits?.cache, cfg.preferences?.file, cfg.online_learning?.file].some(file => file &&
+        ['', '-journal', '-shm', '-wal'].some(suffix => file + suffix === h.file || h.file + suffix === file))) fail('INVALID_CONFIG');
+  }
   return cfg;
 }
 
@@ -268,10 +293,22 @@ function formatBoardRow(row) {
   const reason = row.match_reason === 'hard' && row.missing_requirements?.length ? null : matchReasons[row.match_reason];
   const lines = [(row.provider + '/' + row.model) + ' · '
     + (Number.isFinite(row.quality_level) ? row.quality_level.toFixed(1) + '/10' : '未知/10')
-    + ' · ' + basisLabels[row.basis]
+    + ' · ' + ({ learned:'本地反馈', transfer:'仅有其他任务或旧版反馈', cold:'冷启动，暂无反馈', prior:'本地快照先验', neutral:'学习数据不可用' }[row.basis] ?? basisLabels[row.basis])
     + (row.basis === 'partial' ? ' · 加权覆盖 ' + Math.round(row.coverage * 100) + '%' : '')
     + (reason ? ' · ' + reason : '')
     + (row.missing_requirements?.length ? ' · 硬性要求未满足或未证实 ' + row.missing_requirements.map(k => labels[k]).join('、') : '')];
+  if (row.online) {
+    const { count, context_count, mean, uncertainty, prior_weight, effective_alpha } = row.online;
+    lines.push('  本地反馈 ' + count + ' 次' + (context_count == null ? '' : ' · 同类 ' + context_count + ' 次')
+      + ' · 估计奖励 ' + mean.toFixed(3)
+      + (uncertainty === null ? ' · 中性回退' : ' · 不确定性 ' + uncertainty.toFixed(3))
+      + (effective_alpha > 0 ? ' · 探索系数 ' + effective_alpha : ''));
+    if (Number.isFinite(row.online.ucb_score)) lines.push('  预测能力 ' + row.quality_level.toFixed(1)
+      + ' · 探索奖励 +' + row.online.bonus.toFixed(2) + ' · 探索上界 ' + row.online.ucb_score.toFixed(2)
+      + (row.online.rejected ? ' · 近期同类负反馈' : ''));
+    if (row.prior) lines.push('  本地快照 ' + row.prior.score.toFixed(1) + '/10 · 权重 '
+      + (prior_weight * 100).toFixed(1) + '% · ' + row.prior.ids.join(' / '));
+  }
   if (row.capabilities && row.required?.length) {
     lines.push('  硬性能力 · ' + capabilitySummary(row.capabilities, row.required));
     const links = new Set(row.required.map(name => row.capabilities[name]?.url).filter(Boolean));
@@ -303,7 +340,9 @@ export function formatResult(result) {
   if (result.research) lines.push(`联网能力资料：${result.research.documented}/${result.research.total} 有依据 · ${result.research.cache_hits} 命中缓存 · ${result.batch_count} 批分类`);
   if (result.routing) {
     lines.push(formatRecommendation(result.routing));
-    lines.push(`价格：${result.routing.known_prices} 可比 · ${result.routing.unknown_prices} 未知/过期；按官方 API 参考价及本地零价比较 1k 输入 + 1k 输出，不是本次账单。`);
+    lines.push(`价格：${result.routing.known_prices} 可比 · ${result.routing.unknown_prices} 未知/过期`
+      + (result.routing.comparison?.estimated_models ? ' · 按同类用量估算，样本不足沿用 1k 输入 + 1k 输出。'
+        : ' · 按官方 API 参考价及本地零价比较 1k 输入 + 1k 输出，不是本次账单。'));
   }
   for (const row of result.candidates) {
     if (result.score_scale === 10) lines.push(formatBoardRow(row));
@@ -314,7 +353,11 @@ export function formatResult(result) {
   if (result.score_scale === 10) {
     const failed = result.boards.filter(b => b.enabled && b.error);
     if (failed.length) lines.push('榜单读取异常 ' + failed.map(b => b.source + ' ' + b.error).join('、'));
-    lines.push('评分口径 ' + result.pipeline_version + ' · 固定参考组百分位');
+    if (result.online) {
+      lines.push('LinUCB V3 · ' + (result.online.mode === 'local' ? '仅本地反馈' : '本地反馈与缓存快照')
+        + ' · 探索系数上限 ' + result.online.alpha + ' · 探索上界仅用于受控试用，预测分不代表成功率。');
+      if (result.online.warning) lines.push('部分学习数据不可用，使用中性分或已有快照 · ' + result.online.warning);
+    } else lines.push('评分口径 ' + result.pipeline_version + ' · 固定参考组百分位');
   } else lines.push(result.research
     ? '仅评分建议；联网资料不代表本地实测，跨批评分尚未校准。'
     : '仅评分建议；能力资料为配置依据，尚无本地成功率校准。');

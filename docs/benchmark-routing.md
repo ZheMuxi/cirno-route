@@ -1,14 +1,16 @@
 # Pi 榜单评分与选模
 
+本文介绍 `/baka learn off` 恢复的原榜单模式。当前默认的[本地在线学习](online-learning.md)不自动查榜或联网补查。`/baka learn hybrid` 只参考已有快照。各模式均可手动管理榜单。
+
 Pi 使用本地 Gemma 4 E4B 判断任务所需的能力和硬性要求，随后用本地快照计算十分制能力分。首次升级在仓库根目录运行 `uv sync --frozen`，在 Pi 执行 `/reload`。Parquet 读取依赖只在同步进程中加载。
 
 | Pi 命令 | 作用 |
 | --- | --- |
-| `/bakamodels` | 查看各榜版本、原始记录数、上次检查时间、失败原因、本地价格覆盖和本会话最近一次评分的匹配统计 |
-| `/bakamodels capabilities` | 查看每个型号的能力状态和证据来源，不发起模型请求 |
-| `/bakamodels refresh` | 立即检查 Arena Text、Arena WebDev 和 Epoch AI |
-| `/bakamodels import livebench 文件路径` | 导入 LiveBench 2.0 官方快照。其他两个来源名为 `superclue`、`decathlon` |
-| `/bakamodels prices` | 单独刷新官方 API 参考价格 |
+| `/baka models` | 查看各榜版本、原始记录数、上次检查时间、失败原因、本地价格覆盖和本会话最近一次评分的匹配统计 |
+| `/baka models capabilities` | 查看每个型号的能力状态和证据来源，不发起模型请求 |
+| `/baka models refresh` | 立即检查 Arena Text、Arena WebDev 和 Epoch AI |
+| `/baka models import livebench 文件路径` | 导入 LiveBench 2.0 官方快照。其他两个来源名为 `superclue`、`decathlon` |
+| `/baka models prices` | 单独刷新官方 API 参考价格 |
 | `/classify 任务` | 查看各候选的分项、原始成绩、来源和价格推荐 |
 | `/bakarouter` | 对下一条及后续普通输入实际选模 |
 | `/superbakarouter` | 用同一评分接口为统筹和各个工作包选模 |
@@ -47,7 +49,7 @@ Pi 在调用中记录真实工具调用和明确指出功能不受支持的 400 
 }
 ```
 
-`/bakamodels capabilities` 展示模型资料和最近补查结果。`/classify 任务` 还会展示本轮必需项和执行限制。例如模型资料写明支持联网，Pi 仍要有已启用的联网工具和可用的工具调用能力。若接口已配置原生联网，可在同一型号的配置顶层写入匹配的 `api`、`base_url` 和 `native_web: true`，仍需联网能力证据。Super 工作角色不能使用其未获授权的工具或输入。任务指定上下文长度时，还要核对当前接口的具体窗口上限。
+`/baka models capabilities` 展示模型资料和最近补查结果。`/classify 任务` 还会展示本轮必需项和执行限制。例如模型资料写明支持联网，Pi 仍要有已启用的联网工具和可用的工具调用能力。若接口已配置原生联网，可在同一型号的配置顶层写入匹配的 `api`、`base_url` 和 `native_web: true`，仍需联网能力证据。Super 工作角色不能使用其未获授权的工具或输入。任务指定上下文长度时，还要核对当前接口的具体窗口上限。
 
 补查逐项校验型号、原文与出处。例如“支持工具调用，但不支持联网”只否定联网，“尚未确认支持图片输入”保留未知。单项超时、格式错误或缺少依据时保留其他有效分项，继续评估其余候选。普通路由、习惯和偏好命中、Super 统筹与派发都受硬性条件约束。
 
@@ -61,7 +63,7 @@ Pi 在调用中记录真实工具调用和明确指出功能不受支持的 400 
 4. 没有直接成绩时，先找同一任务分项的其他推理档位。按照已知档位顺序选最近档，距离相同取较低档。请求使用默认值时优先保留榜单未注明档位的成绩，否则在已测档位中取中间档，偶数个取中间偏低档。均标注为**条件参考**，不根据最高分挑选档位。未披露档位不等于关闭推理。
 5. 精确任务分项不可用时，只允许预先列出的相关任务回退。例如 React 或 HTML 可参考同档位 WebDev 总榜，创意写作可参考同档位 Text 总榜。图片转网页不能用普通网页成绩替代。不同评测环境冲突且不能区分时保留未知。
 
-`/classify` 可查看请求档位、实际参照的榜单标签和缺项原因。`/bakamodels` 的有分比例按「直接实测（含部分实测）＋条件参考」除以通过硬性筛选的候选数计算。统计仅保留本会话最近一次评分的汇总，不保存输入原文。资料推定和未知分开计数。有分比例反映证据覆盖范围，无法用它衡量任务完成率。
+`/classify` 可查看请求档位、实际参照的榜单标签和缺项原因。`/baka models` 的有分比例按「直接实测（含部分实测）＋条件参考」除以通过硬性筛选的候选数计算。统计仅保留本会话最近一次评分的汇总，不保存输入原文。资料推定和未知分开计数。有分比例反映证据覆盖范围，无法用它衡量任务完成率。
 
 ## 十分制怎样计算
 
@@ -106,7 +108,7 @@ Pi 在调用中记录真实工具调用和明确指出功能不受支持的 400 
 }
 ```
 
-执行 `/bakamodels import livebench ./说明.json`。相对路径从当前 Pi 工作目录解析。JSON 表支持用 `rows_path` 指向记录数组，例如 `["data","rows"]`。如原表分别记录档位或环境，可指定 `effort_column`、`environment_column`。分数越低越好时设置 `"direction":"lower"`。也可在说明文件直接提供 `rows` 数组，每条包含 `section, model, score, unit, metric, environment` 和可选的 `effort`。
+执行 `/baka models import livebench ./说明.json`。相对路径从当前 Pi 工作目录解析。JSON 表支持用 `rows_path` 指向记录数组，例如 `["data","rows"]`。如原表分别记录档位或环境，可指定 `effort_column`、`environment_column`。分数越低越好时设置 `"direction":"lower"`。也可在说明文件直接提供 `rows` 数组，每条包含 `section, model, score, unit, metric, environment` 和可选的 `effort`。
 
 导入分项使用固定参照组。官方表与内置参照不重合时，可在说明文件提供 `reference_groups`，例如 `{"math":{"version":"math-panel-v1","models":["确切型号 A","确切型号 B","确切型号 C"]}}`。参照至少三个，同一组版本的成员固定，换成员必须更换组版本。没有完整参照时仍保留原始成绩。
 

@@ -542,7 +542,7 @@ class TaskScores:
                 pass
             return value, False
 
-    async def score(self, needs, models):
+    async def score(self, needs, models, *, snapshot_only=False):
         state = await asyncio.to_thread(self.store.state, True)
         tables = Tables(state)
         primary, secondary = needs["primary"], needs["secondary"]
@@ -583,6 +583,8 @@ class TaskScores:
             row["hard_sources"] = {}
 
             async def lookup(dim, case, sources, protocols):
+                if snapshot_only:
+                    return []
                 query = {
                     "model": model,
                     "effort": effort,

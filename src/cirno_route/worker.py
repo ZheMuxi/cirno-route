@@ -285,11 +285,11 @@ async def serve(settings, directory, *, reuse_existing=True, backend="node-llama
                 result = await backend.profile(packet["body"], progress, benchmarks=True)
                 emit({"type": "result", "id": request_id, "result": result})
                 return
-            if packet.get("method") in {"board_admin", "board_score"}:
+            if packet.get("method") in {"board_admin", "board_score", "board_snapshot"}:
                 if board_store is None:
                     board_store = BoardStore(directory / "leaderboards")
                 body = packet["body"]
-                if packet["method"] == "board_score":
+                if packet["method"] in {"board_score", "board_snapshot"}:
                     conf = settings.capability_research
                     scores = TaskScores(
                         board_store,
@@ -299,7 +299,11 @@ async def serve(settings, directory, *, reuse_existing=True, backend="node-llama
                         unknown_ttl=conf.unknown_ttl_hours * 3600,
                         retry=conf.failure_retry_seconds,
                     )
-                    result = await scores.score(body["needs"], body["models"])
+                    result = await scores.score(
+                        body["needs"],
+                        body["models"],
+                        snapshot_only=packet["method"] == "board_snapshot",
+                    )
                 elif body["action"] in {"due", "refresh"}:
                     result = await board_store.refresh(body["action"] == "refresh")
                 elif body["action"] == "status":

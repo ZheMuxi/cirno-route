@@ -1,6 +1,10 @@
 import { readFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
+import { ONLINE_POLICY, onlineChoice, modelCost } from './online-policy.mjs';
+import { estimateCost } from './cost-prediction.mjs';
+export { ONLINE_POLICY, modelCost };
+export const COST_ESTIMATES = Symbol('local usage estimates');
 
 export const PRICE_MODES = Object.freeze({
   cheap: '希望便宜', balanced: '均衡', premium: '接受昂贵',
@@ -141,13 +145,23 @@ const expensive = (a, b) => {
   return (aKnown ? cost(b) - cost(a) : 0) || a.candidate_id.localeCompare(b.candidate_id);
 };
 
+// Only the in-process learner may authorize a neutral/cold score. A serialized
+// catalog or a remote research response cannot assert this symbol.
+export const ONLINE_SCORE = Symbol('local online score');
+
+
 export function suitable(result, row) {
   if (!row || result.source !== 'gemma' || result.status === 'blocked'
-    || ['missing','unclear'].includes(result.input_status) || !row.evidence_ids?.length) return false;
+    || ['missing','unclear'].includes(result.input_status)) return false;
   if (row.hard_ok === false || row.missing_requirements?.length) return false;
   const requirements = row.required ?? result.task_profile?.requirements ?? [];
   if (requirements.some(name => row.hard_states && row.hard_states[name] !== 'supported'
       || row.capabilities?.[name]?.state === 'unsupported')) return false;
+  if (result.online) return row[ONLINE_SCORE] === true && result.score_scale === 10
+    && result.status === 'ok' && result.input_status === 'ready' && row.hard_ok === true
+    && requirements.every(name => row.capabilities?.[name]?.state === 'supported')
+    && Number.isFinite(row.quality_level) && row.quality_level >= 0 && row.quality_level <= 10;
+  if (!row.evidence_ids?.length) return false;
   if (result.score_scale !== 10) return Number.isInteger(row.quality_level) && row.quality_level >= 3 && row.quality_level <= 4;
   if (row.hard_ok !== true) return false;
   if (row.basis === 'inferred') return row.quality_level === null && row.coverage === 0;
@@ -186,49 +200,71 @@ export class ModelRotation {
   }
 }
 
-export function recommend(result, book, mode = 'balanced', now = new Date(), { rotation, loads } = {}) {
+export function recommend(result, book, mode = 'balanced', now = new Date(), { rotation, loads, allowTrial = true } = {}) {
   if (!Object.hasOwn(PRICE_MODES, mode)) fail('PRICE_PREFERENCE_INVALID');
-  const candidates = result.candidates.map(row => ({
-    ...row, pricing: resolvePrice(book, row.provider, row.model, now),
-  }));
+  let estimated = 0;
+  const candidates = result.candidates.map(row => {
+    const pricing = resolvePrice(book, row.provider, row.model, now);
+    // Never accept a cost prediction from the price book itself.
+    delete pricing.estimated_cost;
+    delete pricing.estimated_samples;
+    const usage = result.online && result[COST_ESTIMATES]?.get(row.candidate_id);
+    const estimate = estimateCost(pricing, usage);
+    if (estimate !== null) {
+      pricing.estimated_cost = estimate;
+      pricing.estimated_samples = usage.samples;
+      estimated++;
+    }
+    return { ...row, pricing };
+  });
   // Unknown/unsupported/partial capabilities never become suitable merely by being cheap.
   const ten = result.score_scale === 10;
   const qualified = candidates.filter(r => suitable(result, r));
   const tier = Math.max(0, ...qualified.map(evidenceTier));
-  const peers = ten ? qualified.filter(r => evidenceTier(r) === tier) : qualified;
+  const peers = ten && !result.online ? qualified.filter(r => evidenceTier(r) === tier) : qualified;
   const coverage = Math.max(0, ...peers.map(r => r.coverage ?? 0));
-  const eligible = ten ? peers.filter(r => r.coverage === coverage) : peers;
-  const highest = Math.max(-1, ...eligible.map(r => r.quality_level ?? -1));
-  const top = eligible.filter(r => (r.quality_level ?? -1) === highest).sort(mode === 'premium' ? expensive : cheap);
-  const tolerance = ten ? (mode === 'cheap' ? 2 : 0.5) : 1;
-  const comparable = eligible.filter(r => (r.quality_level ?? -1) >= highest - tolerance
-    && r.pricing.status === 'known').sort(cheap);
-  let selected = top[0] ?? null;
-  let reason = selected ? (mode === 'premium' ? 'QUALITY_FIRST_EXPENSIVE_TIE' : 'QUALITY_FIRST')
-    : 'NO_SUITABLE_CANDIDATE';
-  if (mode === 'cheap' && comparable.length) {
-    selected = comparable[0];
-    reason = 'CHEAPEST_SUITABLE';
-  } else if (mode === 'balanced' && comparable.length && selected
-      && Number.isFinite(cost(selected)) && cost(selected) > 3 * cost(comparable[0])) {
-    selected = comparable[0];
-    reason = 'LARGE_SAVING_WITH_SMALL_QUALITY_GAP';
-  }
-  if (selected && !Number.isFinite(cost(selected))) reason = 'PRICE_UNKNOWN_QUALITY_ONLY';
-  let tieCount = 0;
-  if (selected && (ten || rotation || loads)) {
-    let tied = eligible.filter(r => r.quality_level === selected.quality_level && cost(r) === cost(selected));
-    if (ten) {
-      const direct = tied.filter(r => r.basis === 'measured' || r.basis === 'partial');
-      if (direct.length) tied = direct;
+  const eligible = ten && !result.online ? peers.filter(r => r.coverage === coverage) : peers;
+  const rotationOrder = rotation ?? new ModelRotation();
+  const lightest = pool => {
+    if (!loads) return pool;
+    const load = r => loads.get(modelKey(r)) ?? 0;
+    const least = Math.min(...pool.map(load));
+    return pool.filter(r => load(r) === least);
+  };
+  const tieBreak = pool => pool.length === 1 ? pool[0] : rotationOrder.preview(lightest(pool));
+  let selected, reason, trigger, tieCount = 0;
+  if (result.online) {
+    const choice = onlineChoice(eligible, result.online, mode, allowTrial, tieBreak);
+    ({ selected, reason, trigger } = choice);
+    tieCount = lightest(choice.peers).length;
+  } else {
+    const highest = Math.max(-1, ...eligible.map(r => r.quality_level ?? -1));
+    const top = eligible.filter(r => (r.quality_level ?? -1) === highest).sort(mode === 'premium' ? expensive : cheap);
+    const tolerance = ten ? (mode === 'cheap' ? 2 : 0.5) : 1;
+    const comparable = eligible.filter(r => (r.quality_level ?? -1) >= highest - tolerance
+      && r.pricing.status === 'known').sort(cheap);
+    selected = top[0] ?? null;
+    reason = selected ? (mode === 'premium' ? 'QUALITY_FIRST_EXPENSIVE_TIE' : 'QUALITY_FIRST')
+      : 'NO_SUITABLE_CANDIDATE';
+    if (mode === 'cheap' && comparable.length) {
+      selected = comparable[0];
+      reason = 'CHEAPEST_SUITABLE';
+    } else if (mode === 'balanced' && comparable.length && selected
+        && Number.isFinite(cost(selected)) && cost(selected) > 3 * cost(comparable[0])) {
+      selected = comparable[0];
+      reason = 'LARGE_SAVING_WITH_SMALL_QUALITY_GAP';
     }
-    if (loads) {
-      const load = r => loads.get(modelKey(r)) ?? 0;
-      const least = Math.min(...tied.map(load));
-      tied = tied.filter(r => load(r) === least);
+    if (selected && !Number.isFinite(cost(selected))) reason = 'PRICE_UNKNOWN_QUALITY_ONLY';
+    if (selected && (ten || rotation || loads)) {
+      let tied = eligible.filter(r => r.quality_level === selected.quality_level && cost(r) === cost(selected));
+      if (ten) {
+        const direct = tied.filter(r => r.basis === 'measured' || r.basis === 'partial');
+        if (direct.length) tied = direct;
+      }
+      tied = lightest(tied);
+      tieCount = tied.length;
+      selected = tieBreak(tied);
     }
-    tieCount = tied.length;
-    selected = tieCount > 1 ? (rotation ?? new ModelRotation()).preview(tied) : tied[0];
   }
   candidates.sort((a, b) => {
     if (a.candidate_id === b.candidate_id) return 0;
@@ -239,12 +275,13 @@ export function recommend(result, book, mode = 'balanced', now = new Date(), { r
   });
   return { ...result, candidates,
     routing: {
-      policy_version: ten ? 'benchmark-price-v2' : 'quality-price-v1', price_preference: mode,
+      policy_version: result.online ? ONLINE_POLICY : ten ? 'benchmark-price-v2' : 'quality-price-v1', price_preference: mode,
       recommended_candidate_id: selected?.candidate_id ?? null,
       ...(tieCount > 1 ? { tie_count:tieCount } : {}),
       provider: selected?.provider ?? null, model: selected?.model ?? null,
-      reason, minimum_quality: ten ? null : 3,
-      comparison: { currency: 'USD', input_tokens: 1000, output_tokens: 1000, cache_hit_ratio: 0 },
+      reason, ...(trigger ? { trial_trigger:trigger } : {}), minimum_quality: ten ? null : 3,
+      comparison: { currency: 'USD', input_tokens: 1000, output_tokens: 1000, cache_hit_ratio: 0,
+        ...(estimated ? { estimated_models:estimated } : {}) },
       known_prices: candidates.filter(r => r.pricing.status === 'known').length,
       unknown_prices: candidates.filter(r => ['unknown', 'stale'].includes(r.pricing.status)).length,
       subscription_prices: 0, // Compatibility with earlier renderers; subscription pricing is retired.
@@ -261,26 +298,41 @@ export function formatPrice(price) {
   const kind = { official: '官方 API 标准价', reference: '官方 API 参考价（非实际账单）', user: '用户配置价', local: '本地 API 费用（不含电力和硬件）' }[price.source];
   const reference = price.source === 'reference' && price.reference_provider && price.reference_model
     ? ` · 基准 ${price.reference_provider}/${price.reference_model}` : '';
+  const estimate = Number.isFinite(price.estimated_cost)
+    ? ` · 同类 ${price.estimated_samples} 次估算 $${price.estimated_cost.toFixed(6)}` : '';
   return `USD/百万 token 输入 ${price.input_per_million} / 输出 ${price.output_per_million}`
-    + ` · 1k+1k 约 $${price.comparison_cost.toFixed(6)} · ${kind}${reference}`;
+    + ` · 1k+1k 约 $${price.comparison_cost.toFixed(6)} · ${kind}${reference}${estimate}`;
 }
 
-export function formatRecommendation(routing) {
-  if (!routing) return '';
+export function routingExplanation(routing) {
   const reasons = {
     QUALITY_FIRST: '能力优先，同分比较价格',
     QUALITY_FIRST_EXPENSIVE_TIE: '能力优先，同分选择已知价格较高的模型',
     CHEAPEST_SUITABLE: '在达到能力门槛的候选中优先低价',
     LARGE_SAVING_WITH_SMALL_QUALITY_GAP: '能力差距不超过 1 级且参考成本节省超过三分之二',
     PRICE_UNKNOWN_QUALITY_ONLY: '缺少可比价格，退回能力优先',
+    BOUNDED_CONTEXT_TRIAL: '常规任务探索，试用同类任务暂无反馈且参考价不高于原推荐的模型',
     NO_SUITABLE_CANDIDATE: '当前没有可推荐的候选，需要有效分类、必要任务资料及至少 3/4 的有依据评分',
   };
-  if (['benchmark-price-v1', 'benchmark-price-v2'].includes(routing.policy_version)) {
+  if (['benchmark-price-v1', 'benchmark-price-v2', 'linucb-price-v1', 'linucb-price-v2', ONLINE_POLICY].includes(routing.policy_version)) {
     reasons.LARGE_SAVING_WITH_SMALL_QUALITY_GAP = '能力差距不超过 0.5 分，参考成本节省超过三分之二';
     reasons.NO_SUITABLE_CANDIDATE = '当前缺少满足硬性要求且有任务能力依据的候选';
   }
+  if (['linucb-price-v1','linucb-price-v2',ONLINE_POLICY].includes(routing.policy_version)) reasons.NO_SUITABLE_CANDIDATE = '当前没有通过硬性能力和输入检查的模型';
+  if (routing.policy_version === ONLINE_POLICY) {
+    reasons.CHEAPEST_SUITABLE = '通过硬性筛选，预测至少 5 分且差距不超过 1.5 分，优先低价';
+    reasons.LARGE_SAVING_WITH_SMALL_QUALITY_GAP = '预测差距不超过 0.5 分，预计节省至少 30%';
+    const label = { negative:'近期同类负反馈', cold:'同类任务冷启动', global:'跨任务累计机会', periodic:'同类定期机会' };
+    const why = Object.hasOwn(label,routing.trial_trigger) ? label[routing.trial_trigger] : '候选证据不足';
+    reasons.BOUNDED_CONTEXT_TRIAL = '常规任务探索 · ' + why + '，在价格限制内试用其他模型';
+  }
+  return typeof routing.reason === 'string' && Object.hasOwn(reasons,routing.reason) ? reasons[routing.reason] : null;
+}
+
+export function formatRecommendation(routing) {
+  if (!routing) return '';
   return `价格偏好：${PRICE_MODES[routing.price_preference]} · 推荐：`
     + (routing.model ? `${routing.provider}/${routing.model}` : '暂不推荐')
-    + `\n${reasons[routing.reason] ?? routing.reason}`
+    + `\n${routingExplanation(routing) ?? routing.reason}`
     + (routing.tie_count > 1 ? ' · ' + routing.tie_count + ' 个同等候选，按会话轮换' : '');
 }

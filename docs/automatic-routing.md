@@ -1,6 +1,6 @@
 # Pi 自动路由
 
-开启 `/bakarouter` 后，Pi 用本地 Gemma 4 E4B 识别任务需求，程序以榜单十分制和价格偏好选择模型。`/classify` 仅展示分类结果。[榜单评分](benchmark-routing.md)
+开启 `/bakarouter` 后，Pi 用本地 Gemma 4 E4B 识别任务需求，根据十分制选模分和价格偏好选择模型。默认使用 [LinUCB 本地在线学习](online-learning.md)，可切换到[榜单评分](benchmark-routing.md)。`/classify` 仅展示分类结果。
 
 首次跨语言等近邻请求可以用本地 Gemma 核验类型和要求。榜单模式还会按本轮能力、可用成绩和价格复核习惯模型。相同输入可复用已识别的任务标签。可通过 `habits.verify_uncertain` 关闭近邻核验。
 
@@ -11,7 +11,7 @@
 重启 Pi 或执行 `/reload` 加载扩展，然后：
 
 ```text
-/bakaprice 希望便宜
+/baka price 希望便宜
 /bakarouter
 用 Python 实现二分查找，补上边界测试。
 ```
@@ -23,11 +23,11 @@
 | `/bakarouter` | 开启普通输入自动选模；无习惯命中时重新分类 |
 | `/bakarouter off` | 停止后续自动选模，保留当前已选中的模型 |
 | `/bakarouter status` | 查看开关和当前被跳过的模型 |
-| `/bakamodels health` | 只读查看每个模型的状态、原因和剩余冷却时间 |
-| `/bakamodels health refresh` | 重新执行低成本启动检查 |
+| `/baka models health` | 只读查看每个模型的状态、原因和剩余冷却时间 |
+| `/baka models health refresh` | 重新执行低成本启动检查 |
 | `/model` | 手动更换模型；习惯功能开启时优先用于下一轮并记录成功使用，随后恢复自动选模 |
 | `/classify 任务` | 只评分和推荐，当前模型保持原样 |
-| `/bakaprice …` | 保存价格偏好，后续路由使用新设置；本命令不调用回答模型 |
+| `/baka price …` | 保存价格偏好，后续路由使用新设置；本命令不调用回答模型 |
 
 自动路由默认关闭；重启或 `/reload` 后需再次开启。价格偏好会跨重启保留。自动选模只修改当前会话，不改 Pi 新会话的默认模型。关闭路由不会恢复启动时的模型，需要时使用 `/model` 选择。
 

@@ -2,6 +2,20 @@
   "schema_version": "1",
   "candidate_source": "pi",
   "leaderboards": { "models": {} },
+  "online_learning": {
+    "mode": "local",
+    "alpha": 0.4,
+    "trial_interval": 10,
+    "global_trial_interval": 5,
+    "trial_max_extra_usd": 0.01,
+    "trial_zero_max_usd": 0,
+    "file": "../.runtime/online-learning/model.sqlite3"
+  },
+  "decision_history": {
+    "enabled": true,
+    "limit": 500,
+    "file": "../.runtime/online-learning/decisions.sqlite3"
+  },
   "batch_size": 8,
   "batch_max_bytes": 28000,
   "pricing_file": "model-prices.json",

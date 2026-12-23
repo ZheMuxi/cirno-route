@@ -11,7 +11,7 @@ v0.3.0 默认使用插件内置的 `node-llama-cpp` 原生后端，保留插件�
 ./scripts/start-pi.sh
 ```
 
-完整安装入口 `install-pi.sh` 已包含原生依赖安装；已有安装可以单独补装。`start-pi-native.sh` 也保留为明确选择原生后端的入口。启动参数透传，例如 `--model your-provider/your-model`。Pi 内继续使用 `/classify`、`/bakarouter` 和 `/bakaprice`。只分类时不执行回答模型，普通对话仍只显示实际回答模型。
+完整安装入口 `install-pi.sh` 已包含原生依赖安装；已有安装可以单独补装。`start-pi-native.sh` 也保留为明确选择原生后端的入口。启动参数透传，例如 `--model your-provider/your-model`。Pi 内继续使用 `/classify`、`/bakarouter` 和 `/baka price`。只分类时不执行回答模型，普通对话仍只显示实际回答模型。
 
 退出 Pi 后运行 `./scripts/start-pi-llama.sh` 可切回原 `llama-server` 后端，也可使用 `CIRNO_LOCAL_BACKEND=llama-server ./scripts/start-pi.sh`。普通入口尊重已有环境变量中的显式选择；取消变量即可恢复原生默认。`CIRNO_RUNTIME_REUSE` 只控制旧后端是否复用外部服务，新后端始终加载自己的原生库。切换后端需要重新启动 Pi，`/reload` 不会更改启动时的环境变量。
 

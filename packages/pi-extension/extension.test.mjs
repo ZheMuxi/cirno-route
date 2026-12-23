@@ -7,25 +7,30 @@ import extension, { registerClassifier } from './index.ts';
 import { LocalBackend } from './local-backend.mjs';
 import { HabitStore, manualTaskProfile } from './habits.mjs';
 
-function habitHarness(t) {
+function habitHarness(t, { verification = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'cirno-habit-extension-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new HabitStore({ file: join(dir, 'habits.json'), enabled: true, threshold: 5, min_similarity: 0.985, min_margin: 0.04 });
   const commands = new Map(), events = new Map();
-  const h = { commands, events, store, calls: 0, embeds: 0, rules: 0, entries: [], notices: [], closes: 0 };
+  const h = { commands, events, store, calls: 0, embeds: 0, rules: 0, entries: [], notices: [], closes: 0, verifications: 0, aborts: 0 };
   const model = { provider: 'p', id: 'best' };
-  const ctx = { mode: 'tui', model, modelRegistry: { getAvailable: () => [model] },
+  const ctx = { mode: 'tui', model, modelRegistry: { getAvailable: () => [model] }, abort() { h.aborts++; },
     ui: { notify: message => h.notices.push(message), setStatus() {} } };
   h.ctx = ctx;
   const semantic = { async embed() { h.embeds++; return { vector: [1, ...Array(383).fill(0)] }; },
     async close() { h.closes++; }, async prepare() {} };
   h.semantic = semantic;
+  h.cfg = { price_preference_file: join(dir, 'price.json'), habits: { verify_uncertain: verification } };
+  h.analyze = async () => ({ schema_version: '1', input_status: 'ready', task_profile: {
+    kind: 'code_implement', difficulty: 'routine', requirements: [], reusable: true } });
+  const backend = { close: async () => {} };
+  if (verification) backend.profile = async text => { h.verifications++; return h.analyze(text); };
   registerClassifier({ registerEntryRenderer() {},
     registerCommand: (name, command) => commands.set(name, command),
     on: (name, handler) => events.set(name, handler),
     appendEntry: (type, data) => h.entries.push({ type, data }),
     async setModel(m) { ctx.model = m; await events.get('model_select')({ model: m, source: 'set' }, ctx); return true; },
-  }, { price_preference_file: join(dir, 'price.json') }, { close: async () => {} }, async (_cfg, _task, opts) => {
+  }, h.cfg, backend, async (_cfg, _task, opts) => {
     h.calls++; h.lastOptions = opts;
     return { status: 'ok', source: 'gemma', candidates: [
       { candidate_id: 'one', provider: 'p', model: 'best', quality_level: 4, evidence_ids: ['ev'] },
@@ -39,23 +44,95 @@ function habitHarness(t) {
   return h;
 }
 
-test('five successful Gemma routes enable semantic bypass; hits and /classify never reinforce', async t => {
+test('five successful Gemma routes enable exact-input bypass without E5; hits and /classify never reinforce', async t => {
   const h = habitHarness(t); await h.command('bakarouter');
   for (let i = 0; i < 5; i++) {
     await h.start(); assert.equal(h.lastOptions.includeTaskProfile, true); await h.finish();
   }
   assert.equal(h.calls, 5); assert.equal(h.rules, 0);
   assert.equal(h.store.read().groups[0].counts[0].count, 5);
+  const learned = h.store.read(), embedsBeforeHit = h.embeds;
   await h.start(); await h.finish(); await h.finish();
-  assert.equal(h.calls, 5); assert.equal(h.store.read().groups[0].counts[0].count, 5);
+  assert.equal(h.calls, 5); assert.equal(h.embeds, embedsBeforeHit);
+  assert.deepEqual(h.store.read(), learned); // Exact hits add neither counts, samples nor receipts.
   assert(h.notices.some(s => s.includes('习惯命中'))); assert.equal(h.entries.length, 0);
   await h.command('classify', '写一个函数');
   assert.equal(h.calls, 6); assert.equal(h.lastOptions.includeTaskProfile, false);
   assert.equal(h.entries.at(-1).type, 'cirno-classification');
-  await h.command('bakahabits', 'off');
+  await h.command('baka', 'habits off');
   await h.start(); await h.finish();
   assert.equal(h.calls, 7); assert.equal(h.lastOptions.includeTaskProfile, false);
   assert.equal(h.store.read().groups[0].counts[0].count, 5);
+});
+
+test('an uncertain first-language match needs Gemma confirmation; repeated verified input skips both encoders and never teaches itself', async t => {
+  const h = habitHarness(t, { verification: true }); await h.command('bakarouter');
+  for (let i = 0; i < 5; i++) { await h.start(); await h.finish(); }
+  const learned = h.store.read();
+  h.semantic.embed = async () => { h.embeds++; return { vector: [0.9, Math.sqrt(0.19), ...Array(382).fill(0)] }; };
+  const query = 'Write a Python palindrome function.';
+  const before = h.embeds;
+  await h.start(query); await h.finish();
+  assert.equal(h.verifications, 1); assert.equal(h.calls, 5); assert.equal(h.embeds, before + 1);
+  assert.deepEqual(h.store.read(), learned);
+  assert(h.notices.some(text => text.includes('Gemma 已核验')));
+  await h.start(query); await h.finish();
+  assert.equal(h.verifications, 1); assert.equal(h.embeds, before + 1); assert.equal(h.calls, 5);
+  assert.deepEqual(h.store.read(), learned);
+  await h.command('classify', query); assert.equal(h.calls, 6); assert.equal(h.verifications, 1);
+  h.cfg.habits.verify_uncertain = false;
+  await h.start(query); assert.equal(h.calls, 7); assert.equal(h.verifications, 1);
+});
+
+test('verification rejects changed requirements, propagates missing input, and stops reusing caches after group changes', async t => {
+  const h = habitHarness(t, { verification: true }); await h.command('bakarouter');
+  for (let i = 0; i < 5; i++) { await h.start(); await h.finish(); }
+  const vector = [0.9, Math.sqrt(0.19), ...Array(382).fill(0)];
+  h.semantic.embed = async () => ({ vector });
+  h.analyze = async () => ({ schema_version: '1', input_status: 'ready', task_profile: {
+    kind: 'code_implement', difficulty: 'routine', requirements: ['tools'], reusable: true } });
+  await h.start('Run a palindrome function'); assert.equal(h.calls, 6); assert.equal(h.verifications, 1);
+  h.analyze = async () => ({ schema_version: '1', input_status: 'missing', task_profile: {
+    kind: 'translate', difficulty: 'routine', requirements: [], reusable: false } });
+  await h.start('Translate the missing text'); assert.equal(h.calls, 6); assert.equal(h.aborts, 1);
+  h.analyze = async () => ({ schema_version: '1', input_status: 'ready', task_profile: {
+    kind: 'code_implement', difficulty: 'routine', requirements: [], reusable: true } });
+  await h.start('Write code in English'); assert.equal(h.calls, 6);
+  await h.command('baka', 'habits threshold 6');
+  await h.start('Write code in English'); assert.equal(h.calls, 7); // Cached confirmation cannot bypass a new threshold.
+  await h.command('baka', 'habits clear');
+  await h.start('Write code in English'); assert.equal(h.calls, 8);
+});
+
+test('stale verification never routes after a settings change; invalid verification falls back to full classification', async t => {
+  const h = habitHarness(t, { verification: true }); await h.command('bakarouter');
+  for (let i = 0; i < 5; i++) { await h.start(); await h.finish(); }
+  h.semantic.embed = async () => ({ vector: [0.9, Math.sqrt(0.19), ...Array(382).fill(0)] });
+  let release, started;
+  const waiting = new Promise(resolve => { started = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  h.analyze = async () => { started(); await gate; return { schema_version: '1', input_status: 'ready', task_profile: {
+    kind: 'code_implement', difficulty: 'routine', requirements: [], reusable: true } }; };
+  const pending = h.start('Write palindrome code'); await waiting;
+  await h.command('bakarouter', 'off'); release(); await pending;
+  assert.equal(h.calls, 5); assert.equal(h.aborts, 0);
+  await h.command('bakarouter'); h.analyze = async () => ({ private: 'not a profile' });
+  await h.start('Write palindrome code'); assert.equal(h.calls, 6);
+  assert(h.notices.every(text => !text.includes('not a profile')));
+});
+
+test('clearing and relearning the same group cannot revive a previous verification cache', async t => {
+  const h = habitHarness(t, { verification: true }); await h.command('bakarouter');
+  const source = '写一个 Python 函数检查回文', query = 'Write a palindrome function.';
+  h.semantic.embed = async text => ({ vector: text === source
+    ? [1, ...Array(383).fill(0)] : [0.9, Math.sqrt(0.19), ...Array(382).fill(0)] });
+  for (let round = 0; round < 2; round++) {
+    for (let i = 0; i < 5; i++) { await h.start(source); await h.finish(); }
+    await h.start(query); await h.finish();
+    assert.equal(h.verifications, round + 1);
+    assert.equal(h.store.read().groups[0].counts[0].count, 5);
+    await h.command('baka', 'habits clear');
+  }
 });
 
 test('only explicit manual choice runs rules; manual selection overrides next automatic route and counts success', async t => {
@@ -76,7 +153,7 @@ test('failed, truncated, cancelled and changed-model replies do not teach habits
     await h.start(); await h.finish(extra);
   }
   assert.equal(h.store.read().groups.length, 0); assert.equal(h.embeds, 0);
-  await h.start(); await h.command('bakaprice', 'cheap'); await h.finish();
+  await h.start(); await h.command('baka', 'price cheap'); await h.finish();
   assert.equal(h.store.read().groups.length, 0);
   await h.start(); await h.events.get('session_shutdown')(); await h.finish();
   assert.equal(h.store.read().groups.length, 0);
@@ -92,9 +169,30 @@ test('semantic errors fall back to Gemma, changed price scope misses, and unavai
   h.semantic.embed = async () => ({ vector: [1, ...Array(383).fill(0)] });
   h.store.lookup = () => ({ provider: 'p', model: 'removed', count: 5, threshold: 5 });
   await h.start('写一个 Python 函数反转列表'); assert.equal(h.calls, 7);
-  await h.command('bakaprice', 'premium');
+  await h.command('baka', 'price premium');
   await h.start(); assert.equal(h.calls, 8);
-  await h.command('bakahabits', 'clear'); assert.equal(h.store.read().groups.length, 0);
+  await h.command('baka', 'habits clear'); assert.equal(h.store.read().groups.length, 0);
+});
+
+test('a price change during semantic matching falls back to classification', async t => {
+  const h = habitHarness(t);
+  h.cfg.pricing_file = `${h.cfg.price_preference_file}.rates`;
+  const setPrice = rate => writeFileSync(h.cfg.pricing_file, JSON.stringify({
+    schema_version: '1', currency: 'USD', models: { 'p/best': {
+      input_per_million: rate, output_per_million: rate, source: 'user',
+      checked_at: '2020-01-01', valid_until: '2099-01-01', note: 'Synthetic fixture.',
+    } },
+  }));
+  setPrice(1);
+  await h.command('bakarouter');
+  for (let i = 0; i < 5; i++) { await h.start(); await h.finish(); }
+  h.semantic.embed = async () => {
+    setPrice(9);
+    return { vector: [1, ...Array(383).fill(0)] };
+  };
+  await h.start('写一个 Python 函数统计列表中的偶数');
+  assert.equal(h.calls, 6);
+  assert(!h.notices.some(message => message.includes('习惯命中')));
 });
 
 test('CIRNO_HABITS=0 restores ordinary Gemma routing without learning or loading E5', async t => {
@@ -106,7 +204,7 @@ test('CIRNO_HABITS=0 restores ordinary Gemma routing without learning or loading
   await h.start(); await h.finish();
   assert.equal(h.calls, 1); assert.equal(h.lastOptions.includeTaskProfile, false);
   assert.equal(h.embeds, 0); assert.equal(h.rules, 0); assert.equal(h.store.read().groups.length, 0);
-  await h.command('bakahabits', 'on'); assert(h.notices.at(-1).includes('CIRNO_HABITS=0'));
+  await h.command('baka', 'habits on'); assert(h.notices.at(-1).includes('CIRNO_HABITS=0'));
 });
 
 test('manual classification and unsupported images never switch models; default routing is off', async t => {
@@ -124,6 +222,7 @@ test('manual classification and unsupported images never switch models; default 
   };
   extension(pi);
   t.after(() => events.get('session_shutdown')());
+  assert.deepEqual([...commands.keys()].sort(), ['baka','bakaprivacy','bakarouter','classify','superbakarouter']);
   assert(commands.has('classify'));
   assert(commands.has('bakarouter'));
   assert(!commands.has('classifier-auto'));
@@ -237,19 +336,19 @@ test('Pi price menu persists choices; only automatic user turns switch models an
   };
   const install = () => registerClassifier(pi, cfg, { close: async () => {} }, classify);
   install();
-  await commands.get('bakaprice').handler('', ctx);
+  await commands.get('baka').handler('price', ctx);
   assert.match(notices.at(-1), /价格偏好：希望便宜/);
   assert.equal(calls, 0);
   await commands.get('classify').handler('unchanged task', ctx);
   assert.equal(entries.at(-1).data.routing.recommended_candidate_id, 'cheap');
   install(); // Reload preserves explicit preference but resets automatic classification.
-  await commands.get('bakaprice').handler('status', ctx);
+  await commands.get('baka').handler('price status', ctx);
   assert.match(notices.at(-1), /希望便宜/);
   choice = undefined;
-  await commands.get('bakaprice').handler('', ctx); // Esc does not overwrite preference.
-  await commands.get('bakaprice').handler('invalid', ctx);
+  await commands.get('baka').handler('price', ctx); // Esc does not overwrite preference.
+  await commands.get('baka').handler('price invalid', ctx);
   assert.match(notices.at(-1), /用法/);
-  await commands.get('bakaprice').handler('接受昂贵', ctx);
+  await commands.get('baka').handler('price 接受昂贵', ctx);
   await commands.get('classify').handler('unchanged task', ctx);
   assert.equal(entries.at(-1).data.routing.recommended_candidate_id, 'best');
   assert.equal(calls, 2);
@@ -259,7 +358,7 @@ test('Pi price menu persists choices; only automatic user turns switch models an
   assert.equal(calls, 3);
   assert.equal(entries.length, 2);
   assert.deepEqual(switches, [{ provider: 'p', id: 'best' }]);
-  await commands.get('bakaprice').handler('希望便宜', ctx);
+  await commands.get('baka').handler('price 希望便宜', ctx);
   await commands.get('classify').handler('unchanged task', ctx);
   assert.equal(ctx.model.id, 'best'); // /classify does not switch, even with automatic routing on.
   assert.equal(entries.at(-1).data.routing.model, 'cheap');
@@ -276,7 +375,7 @@ test('Pi price menu persists choices; only automatic user turns switch models an
   await commands.get('classify').handler('unchanged task', ctx);
   assert.deepEqual(entries.at(-1).data, { error: 'PRICING_FILE_UNAVAILABLE' });
   assert.equal(calls, 5);
-  await commands.get('bakaprice').handler('均衡', ctx);
+  await commands.get('baka').handler('price 均衡', ctx);
   assert.match(notices.at(-1), /价格偏好：均衡/);
 });
 
@@ -308,7 +407,7 @@ test('turn off/on, preference changes, manual model changes and shutdown invalid
     if (change === 'off-on') {
       await commands.get('bakarouter').handler('off', ctx);
       await commands.get('bakarouter').handler('', ctx);
-    } else if (change === 'preference') await commands.get('bakaprice').handler('premium', ctx);
+    } else if (change === 'preference') await commands.get('baka').handler('price premium', ctx);
     else if (change === 'manual') {
       ctx.model = { provider: 'p', id: 'manual-selection' };
       await events.get('model_select')({ model: ctx.model, source: 'set' }, ctx);
@@ -318,6 +417,109 @@ test('turn off/on, preference changes, manual model changes and shutdown invalid
     assert.equal(switches.length, 0, change);
     assert.equal(entries.length, 0, change);
   }
+});
+
+function safetyHarness(t) {
+  const commands = new Map(), events = new Map();
+  const models = [{ provider: 'p', id: 'best', api: 'test', baseUrl: 'http://localhost/first' },
+    { provider: 'p', id: 'second', api: 'test', baseUrl: 'http://localhost/second' }];
+  const h = { models, commands, events, aborts: 0, calls: 0, switches: [], notices: [], entries: [] };
+  const ctx = { mode: 'tui', model: models[0], modelRegistry: { getAvailable: () => models },
+    abort() { h.aborts++; }, ui: { notify: text => h.notices.push(text), setStatus() {} } };
+  h.result = () => ({ status: 'ok', source: 'gemma', input_status: 'ready',
+    candidates: models.map((model, i) => ({ candidate_id: model.id, provider: model.provider,
+      model: model.id, quality_level: 4 - i, evidence_ids: ['e'] })) });
+  registerClassifier({ registerEntryRenderer() {},
+    registerCommand: (name, value) => commands.set(name, value),
+    on: (name, value) => events.set(name, value), appendEntry: (type, data) => h.entries.push({ type, data }),
+    async setModel(model) {
+      h.switches.push(model.id);
+      if (h.switchFails) return false;
+      ctx.model = model;
+      await events.get('model_select')({ model, source: 'set' }, ctx);
+      return true;
+    },
+  }, {}, { close: async () => {} }, async (_cfg, _text, opts) => {
+    h.calls++; h.roster = opts.getModels(); return h.result();
+  });
+  h.ctx = ctx;
+  h.command = (name, arg = '') => commands.get(name).handler(arg, ctx);
+  h.start = (event = {}) => events.get('before_agent_start')({ messageType: 'user', prompt: 'task', ...event }, ctx);
+  h.finish = async (stopReason, settle = true) => {
+    await events.get('agent_end')({ messages: [{ role: 'assistant', provider: ctx.model.provider,
+      model: ctx.model.id, content: [{ type: 'text', text: 'answer' }], stopReason }] }, ctx);
+    if (settle) await events.get('agent_settled')({ aborted: false }, ctx);
+  };
+  t.after(() => events.get('session_shutdown')());
+  return h;
+}
+
+test('automatic missing/unclear input, weak scores and classifier errors stop execution; /classify remains read-only', async t => {
+  const h = safetyHarness(t); await h.command('bakarouter');
+  for (const inputStatus of ['missing', 'unclear']) {
+    h.result = () => ({ status: 'ok', source: 'gemma', input_status: inputStatus,
+      candidates: [{ candidate_id: 'best', provider: 'p', model: 'best', quality_level: 4, evidence_ids: ['e'] }] });
+    const before = h.aborts;
+    await h.start(); assert.equal(h.aborts, before + 1); assert.equal(h.switches.length, 0);
+    await h.command('classify', 'task'); assert.equal(h.aborts, before + 1);
+    assert.equal(h.entries.at(-1).data.routing.recommended_candidate_id, null);
+  }
+  h.result = () => ({ status: 'abstain', source: 'gemma', candidates: [] });
+  await h.start(); assert.equal(h.aborts, 3);
+  h.result = () => { throw new Error('secret error content'); };
+  await h.start(); assert.equal(h.aborts, 4);
+  assert(h.notices.some(text => text.includes('CLASSIFIER_INTERNAL_ERROR')));
+  assert(h.notices.every(text => !text.includes('secret error content')));
+});
+
+test('failed model switches stop the turn instead of answering with the old model', async t => {
+  const h = safetyHarness(t); h.ctx.model = h.models[1]; h.switchFails = true;
+  await h.command('bakarouter'); await h.start();
+  assert.equal(h.aborts, 1); assert.equal(h.ctx.model.id, 'second');
+  assert(h.notices.some(text => text.includes('ROUTER_SWITCH_FAILED')));
+});
+
+test('real turn failures cool only automatic selection; manual success restores the same endpoint', async t => {
+  const h = safetyHarness(t); await h.command('bakarouter');
+  for (let i = 0; i < 2; i++) { await h.start(); await h.finish('error'); }
+  await h.command('bakarouter', 'status'); assert(h.notices.at(-1).includes('p/best'));
+  await h.start(); assert.equal(h.ctx.model.id, 'second');
+  assert.deepEqual(h.roster.map(m => m.id), ['second']); assert.equal(h.aborts, 0);
+  await h.command('classify', 'task');
+  assert.equal(h.roster.length, 2); assert.equal(h.entries.at(-1).data.candidates.length, 2);
+  assert.equal(h.ctx.model.id, 'second'); // The inspection command never executes or switches.
+  await h.command('bakarouter', 'off'); h.ctx.model = h.models[0];
+  await h.start(); await h.finish('stop');
+  await h.command('bakarouter'); await h.start();
+  assert.equal(h.ctx.model.id, 'best'); assert.equal(h.roster.length, 2);
+});
+
+test('automatic turns append one format guideline without replacing existing prompt sections', async t => {
+  const h = safetyHarness(t), systemPromptOptions = { promptGuidelines: ['existing guideline'] };
+  await h.command('bakarouter');
+  await h.start({ systemPromptOptions }); await h.start({ systemPromptOptions });
+  assert.equal(systemPromptOptions.promptGuidelines.length, 2);
+  assert.equal(systemPromptOptions.promptGuidelines[0], 'existing guideline');
+  assert.match(systemPromptOptions.promptGuidelines[1], /本轮用户明确要求/);
+  const custom = { customPrompt: 'Custom system prompt', promptGuidelines: [], appendSystemPrompt: 'User addendum' };
+  await h.start({ systemPromptOptions: custom }); await h.start({ systemPromptOptions: custom });
+  assert.equal(custom.customPrompt, 'Custom system prompt');
+  assert.equal(custom.appendSystemPrompt.match(/本轮用户明确要求/g).length, 1);
+  assert(custom.appendSystemPrompt.startsWith('User addendum'));
+});
+
+test('automatic retries count once after settlement, and recovered or aborted runs do not cool a model', async t => {
+  const h = safetyHarness(t); await h.command('bakarouter');
+  await h.start();
+  await h.finish('error', false); await h.finish('error', false); await h.finish('error');
+  await h.command('bakarouter', 'status'); assert(h.notices.at(-1).includes('没有处于冷却'));
+  await h.start(); await h.finish('error', false); await h.finish('stop');
+  await h.start(); await h.finish('error', false);
+  await h.events.get('agent_settled')({ aborted: true }, h.ctx);
+  await h.start(); await h.finish('error');
+  await h.command('bakarouter', 'status'); assert(h.notices.at(-1).includes('没有处于冷却'));
+  await h.start(); await h.finish('error');
+  await h.command('bakarouter', 'status'); assert(h.notices.at(-1).includes('p/best'));
 });
 
 test('team assignment and one alternate both honor the price mode; workers return reports without tools', async () => {

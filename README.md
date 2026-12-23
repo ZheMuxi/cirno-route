@@ -2,12 +2,12 @@
 
 CirnoRoute 使用本地 Gemma 4 E4B 分析任务与候选模型资料，再结合用户明确选择的价格偏好，为 Pi 选择回答模型。也可以单独使用 CLI、Python 接口或本地 HTTP API，只获取分类结果。
 
-当前版本为 **v0.8.0**，作为后续路由研究的对照基线。普通路由和 Super 协作共用模型健康检查与硬性能力筛选。评分时区分直接实测、条件参考和资料推定，同等条件下轮换选模。[v0.8.0 基线说明](releases/v0.8.0.md) · [榜单评分与操作说明](docs/benchmark-routing.md)
+当前开发版以 [v0.8.0](releases/v0.8.0.md) 为对照基线。Pi 默认试用 [LinUCB 本地在线学习](docs/online-learning.md)，普通路由和 Super 协作共用模型健康检查与硬性能力筛选。可用 `/baka learn off` 切回[原榜单流程](docs/benchmark-routing.md)。
 
 ## 主要功能
 
-- **本地分类**使用 Gemma 识别主次能力和硬性要求，程序用固定参考模型组计算分项百分位。
-- **能力资料**来自自动同步的官方榜单和手动导入的快照。所需资料不足或读取失败时按缺项调用 DeepSeek Search。
+- **本地分类**使用 Gemma 识别任务，复用多语言 E5 编码。[LinUCB V3](docs/online-learning.md)分别显示预测能力与探索奖励。低风险普通任务可按反馈和费用限制试用其他合格模型。权重与试用计数保存在本机 SQLite。
+- **榜单可选**。默认跳过自动同步和联网补查。混合模式只参考已有快照，原榜单模式保留自动同步和 DeepSeek Search 补查。
 - **价格偏好**提供希望便宜、均衡、接受昂贵三档。价格独立于能力分，本地运行的 API 费用按 0 计算。
 - **Pi 自动路由**：开启后根据能力与价格选模回答；普通对话隐藏评分，显示实际回答模型。
 - **多模型协作**。开启 `/superbakarouter` 后，本地路由器按任务和价格选统筹及各角色的模型。执行者可在分配的路径内读写文件、运行指定检查。统筹按依赖派工，依据实际成果验收或返工。[协作路由说明](docs/team-routing.md)
@@ -29,7 +29,7 @@ CirnoRoute 使用本地 Gemma 4 E4B 分析任务与候选模型资料，再结�
 | Pi | 安装脚本按锁文件安装 1.2.0 |
 | 本地推理 | 默认使用锁定的 node-llama-cpp 原生包与 Gemma GGUF，保留 llama-server 后端 |
 | 执行模型 | 用户自行提供可用的 API 服务、模型配置和凭据 |
-| 联网研究 | 默认使用 DeepSeek 搜索与研究接口，需要相应凭据和网络连接 |
+| 联网研究 | 可选。使用 DeepSeek 搜索与研究接口时需要相应凭据和网络连接 |
 
 目前 llama.cpp 自动下载清单提供 **macOS arm64 / x64** 安装包，真实本地推理主要在 Apple Silicon 上验证。其他平台需要自行准备匹配的运行时，尚未完整验证；下面的启动脚本使用 POSIX shell。
 
@@ -89,7 +89,7 @@ uv sync --frozen --python 3.12
 
 默认研究模型 ID 为 `deepseek-flash`。模型整理与搜索分别配置，可调整 `config.json` 中的 `capability_research`，详见 [能力资料查询](docs/capability-research.md)。
 
-Pi 使用本地榜单评分，DeepSeek Search 按需补查。价格可通过 `/bakamodels prices` 单独更新。各渠道采用厂商官方 API 参考价，有效的手动价格优先，未确认或过期的价格保持未知。[榜单评分](docs/benchmark-routing.md) · [模型价格](docs/model-pricing.md)
+Pi 默认本地学习无需研究接口密钥。价格可通过 `/baka models prices` 单独更新。各渠道采用厂商官方 API 参考价，有效的手动价格优先，未确认或过期的价格保持未知。[本地学习](docs/online-learning.md) · [模型价格](docs/model-pricing.md)
 
 本地零价需要在 `config/pi-classifier.json` 的 `local_price_models` 中明确绑定模型和回环地址，并与 Pi 当前执行模型地址一致；已在文件保护中登记为本地的模型也可提供此绑定。仅使用本机代理地址不代表本地推理，价格登记也不授予受保护文件访问权限。这里的 0 只表示 API token 费用，不包含硬件和电费。
 
@@ -128,34 +128,24 @@ PYKEYS
 
 保持上述目录结构时，也可使用 `../Pi/pi-classifier`。首次有效分类会检测并准备 Gemma 和 llama.cpp；**使用 Pi 插件时，不需要另开终端启动本地分类服务**。后续分类复用后台进程，退出或重载 Pi 时回收插件自己启动的进程。
 
-| Pi 命令 | 行为 |
+**日常只需记住 `/baka`。** 在菜单中用方向键和回车选择路由模式、价格偏好、本地学习、学习统计、模型管理、习惯与偏好、文件保护。Esc 取消。
+
+| 快捷入口 | 用途 |
 | --- | --- |
-| `/classify 任务内容` | 只分类，查看全部候选的评分和推荐 |
-| `/bakamodels` | 查看快照版本、同步状态、异常和价格覆盖 |
-| `/bakamodels capabilities` | 查看各模型的五项[硬性能力与证据来源](docs/benchmark-routing.md#硬性能力如何判断) |
-| `/bakamodels health` | 查看[模型健康状态](docs/automatic-routing.md#模型健康管理)、暂停原因和剩余冷却时间 |
-| `/bakamodels health refresh` | 重新检查服务目录、支持的余额接口及受管本地服务，不生成回答 |
-| `/bakamodels refresh` | 立即同步 Arena 和 Epoch 官方分项 |
-| `/bakamodels import 来源 文件路径` | 导入其他三个榜的官方快照 |
-| `/bakamodels prices` | 单独更新官方 API 参考价格 |
-| `/bakaprice 希望便宜` | 在能力达标的候选中优先低价 |
-| `/bakaprice 均衡` | 能力差距较小且节省明显时选择便宜模型 |
-| `/bakaprice 接受昂贵` | 优先能力，同分选择已知价格更高的模型 |
-| `/bakaprice status` | 查看当前价格偏好 |
-| `/bakarouter` | 开启普通输入的自动选模与回答 |
-| `/bakarouter off` | 关闭自动路由，保留当前模型 |
-| `/bakarouter status` | 查看自动路由状态和暂时冷却的模型 |
-| `/bakahabits status` | 查看习惯总开关、E5 门槛及记录数量 |
-| `/bakahabits off` / `on` | 关闭或开启轻量模型偏好和 E5 习惯的总开关 |
-| `/bakahabits threshold 5` / `clear` | 调整 E5 门槛或清空习惯记录 |
-| `/bakaprefs status` / `on` / `off` / `clear` | 查看、开启、关闭或清空轻量模型偏好 |
-| `/bakaprivacy add <路径>` / `remove <路径>` | 添加或移除文件、目录保护规则 |
-| `/bakaprivacy local provider/model` / `trust provider/model` | 登记本地或可信执行模型，绑定当前端点 |
-| `/bakaprivacy revoke provider/model` / `status` | 撤销模型许可或查看保护状态 |
+| `/bakarouter` | 开启普通自动路由，追加 `off` 关闭 |
+| `/superbakarouter` | 开启多模型协作，追加 `status` 查看分工 |
+| `/classify 任务内容` | 只看评分和推荐，不执行任务 |
+| `/bakaprivacy` | 查看文件保护规则及操作方式 |
+
+**任务评价**。开启本地学习时，普通对话完成后会弹出评价选项。选择满意、基本满意或不满意即可记录一次反馈。默认选中跳过评价，按 Esc 或直接输入下一条任务也能跳过。详情见[本地在线学习](docs/online-learning.md)。
+
+**[学习统计](docs/decision-statistics.md)**。在 `/baka` 选择“学习统计”，查看最近决策、实际执行模型、满意率、耗时和估算费用。“近期变化”可对照选模时已有反馈和尚无反馈的任务。默认只在本机保留最近 500 个主任务，受保护会话和 `/classify` 预览不记录。可独立暂停或清空统计。
+
+原有命令仍可直接输入，脚本也可使用 `/baka price 均衡`、`/baka learn status`、`/baka stats` 等写法。
 
 自动路由每次启动默认关闭，价格偏好跨重启保留。每轮用户输入只选一次模型，工具续传沿用该模型。关闭自动路由后可用 Pi 的 `/model` 手动更换模型。修改扩展后重启 Pi 或 `/reload`，然后按需再次开启路由。
 
-已有安装升级时运行 `uv sync --frozen` 并在 Pi 执行 `/reload`。分类从本地快照读分，`/bakamodels` 可以查看同步进度。
+已有安装升级时运行 `uv sync --frozen` 并在 Pi 执行 `/reload`。用 `/baka learn status` 查看生效的策略。旧配置没有 `online_learning` 时保持原流程，可按[配置示例](config/pi-classifier.json)补上该项。
 
 文件保护独立于自动路由开关。初始没有保护路径或可信执行模型；应先配置路径和许可模型，再读取敏感文件。本机地址可能是云模型代理，不会被自动视为本地推理，插件内置的 Gemma 分类器也不会自动成为回答模型。会话涉及受保护文件后，后续内容仍受相同限制；存在规则时，不可信模型的 shell、目录遍历及未知工具会被保守拦截。完整命令、会话范围和适配限制见 [文件保护说明](docs/file-privacy.md)。
 
@@ -232,6 +222,8 @@ node --test packages/pi-extension/*.test.mjs
 
 ## 文档与版本
 
+- [LinUCB V3 开发记录](docs/changes-2026-12-23.md)
+- [第一阶段研究 · 离线缺失成绩预测](docs/missing-score-experiment.md)
 - [模型能力查询](docs/capability-research.md)
 - [分类提速与上下文压缩](docs/classifier-speed.md)
 - [模型价格与三档偏好](docs/model-pricing.md)
