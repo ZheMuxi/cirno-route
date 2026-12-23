@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { priceMode, formatPrice, formatRecommendation } from './pricing.mjs';
 import { normalizePricingContext } from './pricing-context.mjs';
+import { capabilitySummary } from './hard-capabilities.mjs';
 
 export class ClassifierError extends Error {
   constructor(code) { super(code); this.code = code; }
@@ -28,6 +29,13 @@ export function readConfig(file) {
   if (cfg.batch_max_bytes !== undefined && (!Number.isInteger(cfg.batch_max_bytes) ||
       cfg.batch_max_bytes < 1000 || cfg.batch_max_bytes > 58000)) fail('INVALID_CONFIG');
   if (cfg.price_preference !== undefined && !priceMode(cfg.price_preference)) fail('INVALID_CONFIG');
+  if (cfg.model_health !== undefined) {
+    const accounts = cfg.model_health?.accounts ?? {};
+    if (!cfg.model_health || typeof cfg.model_health !== 'object' || Array.isArray(cfg.model_health)
+      || typeof accounts !== 'object' || Array.isArray(accounts)
+      || Object.entries(accounts).some(([id, alias]) => !id.includes('/') || !idPattern.test(alias)
+        || typeof alias !== 'string' || /^(?:sk-|oc_sk_)/i.test(alias))) fail('INVALID_CONFIG');
+  }
   if (cfg.habits !== undefined) {
     const h = cfg.habits;
     if (!h || typeof h.enabled !== 'boolean' || !Number.isInteger(h.threshold) || h.threshold < 1 || h.threshold > 1000
@@ -233,22 +241,53 @@ const labels = { frontend: '前端', coding: '编程', math: '数学', reasoning
   text: '语言写作', chinese: '中文', tools: '工具', web: '联网', vision: '视觉',
   long_context: '长上下文', structured_output: '结构化输出' };
 
+const basisLabels = { measured: '实测分项齐全', partial: '部分实测', reference: '条件参考（降级）',
+  inferred: '资料推定（候补）', unknown: '资料不足' };
+
+const matchReasons = { not_listed: '榜单未收录该型号', effort: '缺少请求档位成绩', task: '缺少目标任务分项',
+  unavailable: '榜单暂无可用成绩', ambiguous: '型号匹配有歧义', no_panel: '无可比参考组',
+  variant: '型号变体未匹配', hard: '硬性要求未满足或未证实', read_failed: '榜单读取失败' };
+
+function formatBoardEvidence(e) {
+  const match = { effort: e.effort && e.requested_effort ? '跨推理档参考' : '档位未核实',
+    task: '相关任务分项参考' }[e.match];
+  const requestedEffort = e.requested_effort || '未注明';
+  const request = {
+    explicit: '请求档位 ' + requestedEffort + '（显式）',
+    default: e.requested_effort ? '请求档位 ' + requestedEffort + '（默认）' : '使用默认档位',
+    unknown: '请求档位未知',
+    na: '档位不适用',
+  }[e.requested_effort_mode];
+  const details = [e.original_model ?? e.model, e.effort || '未注明档位', e.environment, e.version];
+  if (match) details.push(...[match, request].filter(Boolean));
+  if (e.reference_version?.includes('/image-panel-')) details.push('备用参照');
+  return e.evaluation + ' ' + e.raw + ' [' + details.join(', ') + '] ' + e.url;
+}
+
 function formatBoardRow(row) {
+  const reason = row.match_reason === 'hard' && row.missing_requirements?.length ? null : matchReasons[row.match_reason];
   const lines = [(row.provider + '/' + row.model) + ' · '
     + (Number.isFinite(row.quality_level) ? row.quality_level.toFixed(1) + '/10' : '未知/10')
-    + ' · ' + ({ measured: '实测分项齐全', partial: '部分实测', inferred: '资料推定（候补）', unknown: '资料不足' }[row.basis])
+    + ' · ' + basisLabels[row.basis]
     + (row.basis === 'partial' ? ' · 加权覆盖 ' + Math.round(row.coverage * 100) + '%' : '')
+    + (reason ? ' · ' + reason : '')
     + (row.missing_requirements?.length ? ' · 硬性要求未满足或未证实 ' + row.missing_requirements.map(k => labels[k]).join('、') : '')];
-  for (const part of row.components) {
+  if (row.capabilities && row.required?.length) {
+    lines.push('  硬性能力 · ' + capabilitySummary(row.capabilities, row.required));
+    const links = new Set(row.required.map(name => row.capabilities[name]?.url).filter(Boolean));
+    for (const link of links) lines.push('  依据 ' + link);
+  }
+  for (const part of Array.isArray(row.components) ? row.components : []) {
+    if (!part || !Number.isFinite(part.weight) || !Array.isArray(part.evidence)
+      || (part.score !== null && !Number.isFinite(part.score))) continue;
     lines.push('  ' + labels[part.dimension] + '（' + Math.round(100 * part.weight) + '%） '
       + (part.score === null ? '未知' : part.score.toFixed(1)) + '  '
-      + part.evidence.map(e => e.evaluation + ' ' + e.raw + ' [' + (e.original_model ?? e.model) + ', '
-        + (e.effort || '未注明档位') + ', ' + e.environment + ', ' + e.version + '] ' + e.url).join(' / '));
-    if (part.missing_evaluations?.length) lines.push('    缺少可比成绩 ' + part.missing_evaluations.join('、'));
+      + part.evidence.filter(Boolean).map(formatBoardEvidence).join(' / '));
+    if (Array.isArray(part.missing_evaluations) && part.missing_evaluations.length) lines.push('    缺少可比成绩 ' + part.missing_evaluations.join('、'));
   }
-  for (const f of row.inferred) lines.push('  资料推定 ' + labels[f.dimension] + ' ' + f.url);
+  for (const f of Array.isArray(row.inferred) ? row.inferred.filter(Boolean) : []) lines.push('  资料推定 ' + labels[f.dimension] + ' ' + f.url);
   if (row.alias) lines.push('  型号映射 ' + row.alias.model + ' ' + row.alias.source_url);
-  for (const q of row.lookups) lines.push('  补查 ' + labels[q.dimension] + ' · '
+  for (const q of Array.isArray(row.lookups) ? row.lookups.filter(Boolean) : []) lines.push('  补查 ' + labels[q.dimension] + ' · '
     + ({missing:'缺项', not_listed:'各榜查无型号', read_failed:'榜单读取失败'}[q.case])
     + (q.cache_hit ? ' · 缓存' : '') + (q.error ? ' · ' + q.error : ''));
   return lines.join('\n');

@@ -1,8 +1,10 @@
 import { runAgentLoop } from '@earendil-works/pi-agent-core';
 import { Type, createAssistantMessageEventStream } from '@earendil-works/pi-ai';
+import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { PrivacyError, toolPaths } from './privacy-policy.mjs';
+import { healthFailure } from './health-errors.mjs';
 
 const MAX_REQUESTS = 8;
 const MAX_TOOLS = 20;
@@ -46,6 +48,14 @@ export class TeamSessionError extends Error {
 
 class ToolError extends Error {}
 const deny = code => { throw new ToolError(code); };
+
+// Pi's Go adapter turns sessionId into x-opencode-session even with caching off.
+// Resolve once per worker so a tool follow-up keeps the same routing header.
+export function workerSessionOptions(model, ctx) {
+  if (model.provider !== 'opencode-go') return {};
+  const id = ctx.sessionManager?.getSessionId?.();
+  return { sessionId: typeof id === 'string' && /^[\x21-\x7e]+$/.test(id) ? id : randomUUID() };
+}
 
 export function workerTools(profile, activeTools, checks) {
   if (profile === 'report' || !Object.hasOwn(guide, profile)) return [];
@@ -174,11 +184,12 @@ function abortable(promise, signal) {
   });
 }
 
-function temporary(status, message = '') {
-  if (/insufficient_quota|billing_hard_limit|credit balance|content_filter|PRIVACY_/i.test(message)) return false;
-  const prefix = /^(?:(\d{3})(?:[:\s]|$)|[A-Za-z][\w .-]{0,50} \((\d{3})\):)/.exec(message);
-  const code = status || Number(prefix?.[1] ?? prefix?.[2]);
-  return code === 408 || code === 429 || (code >= 500 && code <= 599);
+export function workerFailure(model, error, response, onOutcome) {
+  const result = healthFailure({ ...error, cause:error, baseUrl:model.baseUrl,
+    status:response?.status ?? error?.status, headers:response?.headers ?? error?.headers });
+  onOutcome?.(result);
+  return ['timeout','rate','transient','local_offline'].includes(result.kind)
+    ? 'TEAM_PROVIDER_TEMPORARY' : 'TEAM_PROVIDER_ERROR';
 }
 
 export async function runTeamSession(model, packet, ctx, signal, options = {}) {
@@ -206,7 +217,8 @@ export async function runTeamSession(model, packet, ctx, signal, options = {}) {
     mayHaveWritten = true;
     options.markSideEffect?.();
   };
-  let status;
+  let responseInfo;
+  let requesting = false;
 
   try {
     if (!Object.hasOwn(guide, profile)) throw fail('TEAM_INVALID_WORK');
@@ -283,6 +295,7 @@ export async function runTeamSession(model, packet, ctx, signal, options = {}) {
         }
       },
     }));
+    const sessionOptions = workerSessionOptions(model, ctx);
     const messages = await runAgentLoop([
       { role: 'system', content: WORKER_GUIDE + ' ' + guide[profile], timestamp: Date.now() },
       { role: 'user', content: JSON.stringify(packet), timestamp: Date.now() },
@@ -293,26 +306,31 @@ export async function runTeamSession(model, packet, ctx, signal, options = {}) {
     }, async () => {}, combined, async (current, context, streamOptions) => {
       guard(context);
       if (requests >= MAX_REQUESTS || byteLength(JSON.stringify(context)) > MAX_TRANSCRIPT) throw fail('TEAM_SESSION_LIMIT');
-      status = undefined;
+      responseInfo = undefined;
       progress('request', ++requests);
+      requesting = true;
       const response = ctx.modelRegistry.streamSimple(current, context, {
+        ...sessionOptions,
         signal: combined,
         reasoning: streamOptions.reasoning,
         maxTokens: Math.min(current.maxTokens || 2048, 3072),
         maxRetries: 0,
         cacheRetention: 'none',
-        onResponse: info => { status = info.status; },
+        onResponse: info => { responseInfo = info; },
       });
       const reply = await abortable(response.result(), combined);
+      requesting = false;
       guard();
       if (reply?.stopReason === 'error' && /PRIVACY_[A-Z_]+/.test(reply.errorMessage ?? '')) {
         throw new PrivacyError('PRIVACY_MODEL_BLOCKED');
       }
-      if (reply?.role !== 'assistant' || reply.provider !== model.provider || reply.model !== model.id || reply.api !== model.api) {
+      if (reply?.role !== 'assistant' || reply.provider !== model.provider || reply.model !== model.id || reply.api !== model.api
+          || (reply.baseUrl && reply.baseUrl !== model.baseUrl)) {
         throw fail('TEAM_IDENTITY_MISMATCH');
       }
+      options.observe?.(reply);
       if (reply.stopReason === 'error') {
-        throw fail(temporary(status, reply.errorMessage) ? 'TEAM_PROVIDER_TEMPORARY' : 'TEAM_PROVIDER_ERROR');
+        throw fail(workerFailure(model,reply,responseInfo,options.onOutcome));
       }
       if (reply.stopReason !== 'stop' && reply.stopReason !== 'toolUse') throw fail('TEAM_INCOMPLETE');
       if (byteLength(JSON.stringify(reply.content)) > MAX_TRANSCRIPT) throw fail('TEAM_SESSION_LIMIT');
@@ -331,6 +349,7 @@ export async function runTeamSession(model, packet, ctx, signal, options = {}) {
       ? final.content.filter(block => block.type === 'text').map(block => block.text).join('\n') : '';
     if (!report.trim() || byteLength(report) > MAX_REPORT) throw fail('TEAM_INCOMPLETE');
     guard({ report, evidence });
+    options.onOutcome?.({ kind:'ready' });
     return { report, evidence };
   } catch (error) {
     if (signal?.aborted) throw fail('TEAM_CANCELLED');
@@ -338,7 +357,9 @@ export async function runTeamSession(model, packet, ctx, signal, options = {}) {
     if (/^PRIVACY_[A-Z_]+$/.test(error?.code ?? '')) throw new PrivacyError(error.code);
     if (/^TEAM_[A-Z_]+$/.test(error?.code ?? '')) throw fail(error.code);
     if (error instanceof ToolError) throw fail('TEAM_INVALID_WORK');
-    if (deadline.aborted || temporary(status || error?.status, error?.message)) throw fail('TEAM_PROVIDER_TEMPORARY');
+    if (requesting) throw fail(workerFailure(model, deadline.aborted ? { status:408 } : error,
+      deadline.aborted ? undefined : responseInfo, options.onOutcome));
+    if (deadline.aborted) throw fail('TEAM_PROVIDER_TEMPORARY');
     throw fail('TEAM_PROVIDER_ERROR');
   }
 }

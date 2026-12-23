@@ -4,8 +4,18 @@ import asyncio
 import bisect
 import hashlib
 import json
+import math
 from collections import Counter, defaultdict
 
+from .benchmark_matching import MatchIndex, environment_matches, match_name
+from .benchmark_panels import select_reference_panel
+from .benchmark_search import (
+    PROVIDER_DOCS,
+    description_state,
+    names_model,
+    provider_document,
+    vendor,
+)
 from .benchmark_sources import (
     AUTO,
     DIMENSIONS,
@@ -13,10 +23,55 @@ from .benchmark_sources import (
     MANUAL_TASKS,
     POLICY,
     REFERENCE,
+    SCORING_VERSION,
     identity,
     spec,
 )
 from .errors import ClassifierError
+from .task_profile import TAXONOMY
+
+HARD = tuple(TAXONOMY["requirements"])
+
+
+def hard_states(raw):
+    """Accept old wire booleans, never treat 'false' or 'unknown' as truthy."""
+    states = {}
+    for name in HARD:
+        value = raw.get(name) if isinstance(raw, dict) else None
+        if value is True or value == "supported":
+            states[name] = "supported"
+        elif value is False or value == "unsupported":
+            states[name] = "unsupported"
+        else:
+            states[name] = "unknown"
+    return states
+
+
+def searched_capability(facts, name, model, provider):
+    # Never let a malformed positive, a vendor generalization, or result order
+    # override the endpoint's own explicit restriction.
+    choices = []
+    for fact in facts:
+        url, quote = fact["url"], fact.get("quote")
+        direct = provider_document(provider, url)
+        if (
+            (not direct and not vendor(model, url))
+            or not isinstance(quote, str)
+            or not names_model(model, quote)
+        ):
+            continue
+        state = (
+            "unsupported"
+            if fact["kind"] == "unsupported"
+            else description_state(model, name, quote, quote)
+        )
+        if state != "unknown":
+            choices.append((direct, state == "unsupported", url, state))
+    if not choices:
+        return "unknown", None
+    _, _, url, state = max(choices)
+    return state, url
+
 
 APPLIES = {
     "arena-text": {"text", "chinese", "coding", "math", "reasoning"},
@@ -54,6 +109,70 @@ def percentile(raw, anchors, direction="higher"):
     return ranks[i - 1] + (ranks[i] - ranks[i - 1]) * (raw - unique[i - 1]) / (
         unique[i] - unique[i - 1]
     )
+
+
+def finite_score(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def supplement_facts(facts, query):
+    """Keep independently usable evidence from a lookup or a persisted result."""
+    if not isinstance(facts, list):
+        raise ValueError("invalid supplement facts")
+    protocols = {p["id"]: p for p in query["protocols"]}
+    accepted = []
+    for fact in facts:
+        if not isinstance(fact, dict) or fact.get("dimension") != query["dimension"]:
+            continue
+        kind = fact.get("kind")
+        if kind not in ("inferred", "unsupported", "measurement"):
+            continue
+        if not isinstance(fact.get("url"), str) or not fact["url"]:
+            continue
+        description = {"kind": kind, "dimension": query["dimension"], "url": fact["url"]}
+        for field in ("quote", "published_at"):
+            if field in fact and (isinstance(fact[field], str) or fact[field] is None):
+                description[field] = fact[field]
+        if kind != "measurement":
+            accepted.append(description)
+            continue
+        protocol, raw = fact.get("protocol"), fact.get("raw")
+        if not isinstance(protocol, str) or protocol not in protocols or not finite_score(raw):
+            continue
+        # A stale or malformed cached measurement must not impersonate a direct
+        # match and displace a correctly attributed conditional observation.
+        p = protocols[protocol]
+        if any(k in fact and fact[k] != p[k] for k in ("environment", "evaluation")):
+            continue
+        if p["version"] != "from-source" and fact.get("version", p["version"]) != p["version"]:
+            continue
+        if fact.get("effort", query["effort"]) != query["effort"]:
+            continue
+        if "model" in fact:
+            try:
+                name, level, variant = identity(fact["model"])
+            except ValueError:
+                continue
+            if (name, variant) != (query["model"], query["variant"]) or (
+                level and level != query["effort"]
+            ):
+                continue
+        measurement = {**description, "protocol": protocol, "raw": raw}
+        anchors = fact.get("reference_scores")
+        if isinstance(anchors, list) and all(finite_score(value) for value in anchors):
+            measurement["reference_scores"] = anchors
+        for field in ("model", "effort", "environment", "version", "evaluation"):
+            if isinstance(fact.get(field), str):
+                measurement[field] = fact[field]
+        accepted.append(measurement)
+    if facts and not accepted:
+        raise ValueError("invalid supplement facts")
+    return accepted
 
 
 def task_metric(evaluation, dim, needs):
@@ -111,14 +230,15 @@ def task_metric(evaluation, dim, needs):
 class Tables:
     def __init__(self, state):
         self.state = state
-        self.members = set()
+        self.index = MatchIndex()
         self.protocols = defaultdict(list)
-        self.by_model = defaultdict(list)
         groups = defaultdict(dict)
         ambiguous = defaultdict(set)
         for board in state.values():
+            if not board["enabled"]:
+                continue
             for r in board.get("rows", []):
-                self.members.add(r["model"])
+                self.index.variants[match_name(r["model"])].add(r["variant"])
                 if not r["dimension"]:
                     continue
                 key = (
@@ -151,16 +271,7 @@ class Tables:
             if not rows:
                 continue
             r = next(iter(rows.values()))
-            cohort = r.get(
-                "references",
-                {"version": POLICY + "/" + r["group"], "models": REFERENCE[r["group"]]},
-            )
-            ref = [identity(n) for n in cohort["models"]]
-            anchors = (
-                [rows[k]["raw"] for k in ref]
-                if all(k in rows and rows[k]["raw"] is not None for k in ref)
-                else []
-            )
+            cohort, anchors = select_reference_panel(r, rows, ambiguous=ambiguous[group])
             protocol = self.protocol(
                 r["evaluation"],
                 r["version"],
@@ -172,11 +283,7 @@ class Tables:
                 cohort,
             )
             self.protocols[r["dimension"]].append((protocol, anchors))
-            if len(set(anchors)) < 2:
-                continue
-            for model, item in rows.items():
-                if item["raw"] is not None:
-                    self.by_model[model].append((item, anchors, protocol))
+            self.index.add(rows, protocol, anchors, ambiguous[group])
 
         # A cold or damaged source can still be calibrated if Search returns the exact
         # model and the entire fixed cohort in one comparable first-party results table.
@@ -250,7 +357,7 @@ class Tables:
             if self.state[p["source"]]["enabled"]
             and task_metric(p["evaluation"], dim, needs)
             and p["variant"] == variant
-            and (not environment or p["environment"] == environment)
+            and environment_matches(environment, p["environment"])
         }
         published = {
             k: (p, a)
@@ -277,7 +384,7 @@ class Tables:
         enabled = [s for s, b in self.state.items() if b["enabled"]]
         relevant = self.sources(dim)
         failed = [s for s in relevant if self.state[s]["error"]]
-        if not measured and model not in self.members:
+        if not measured and match_name(model) not in self.index.variants:
             uncertain = [s for s in enabled if self.state[s]["error"]]
             if uncertain:
                 return "read_failed", sorted(set(uncertain + failed))
@@ -287,16 +394,113 @@ class Tables:
         return (None, []) if measured else ("missing", relevant)
 
 
+def snapshot_score(run):
+    record, anchors, protocol = run
+    return {
+        **record,
+        "points": percentile(record["raw"], anchors, protocol["direction"]),
+        "via": "snapshot",
+        "reference_version": protocol["reference_version"],
+    }
+
+
+def component_evidence(tables, key, mode, environment, selected, samples):
+    """Prefer exact measurements (including Search) to any conditional observation."""
+    by_eval = defaultdict(list)
+    for sample in samples.values():
+        if environment_matches(environment, sample["environment"]):
+            by_eval[sample["evaluation"]].append(sample)
+    evidence = [items[0] for items in by_eval.values() if len(items) == 1]
+    _, effort, _ = key
+    # An unspecified worker request and an unlabelled result do not prove that
+    # the provider and benchmark used the same reasoning budget.
+    uncertain = mode in ("default", "unknown") and not effort
+    if evidence and not uncertain:
+        return evidence, None
+    conflicts = {name for name, items in by_eval.items() if len(items) > 1}
+    if evidence:
+        references = [("effort", sample) for sample in evidence]
+    elif mode in ("explicit", "default", "unknown", "na"):
+        choices, ambiguous = tables.index.alternatives(key, selected, environment, conflicts)
+        references = [
+            (reason, snapshot_score(run))
+            for reason, run in choices
+            if mode != "na" or reason == "task"
+        ]
+        if ambiguous and not references:
+            return [], "ambiguous"
+    else:
+        # Legacy callers without request metadata retain exact matching.
+        references = []
+    if references:
+        return [
+            {**sample, "match": reason, "requested_effort": effort, "requested_effort_mode": mode}
+            for reason, sample in references
+        ], references[0][0]
+    return [], "ambiguous" if conflicts else tables.index.reason(key, selected)
+
+
+def finish_score(row, parts):
+    # Never fill a hole in observed coverage with reference data. Normalize
+    # references separately, and only when the candidate has no direct score.
+    direct = any(evidence and not reason for _, _, _, evidence, reason in parts)
+    weighted = 0.0
+    reasons = []
+    for dim, weight, expected, evidence, reason in parts:
+        if reason and direct:
+            evidence = []
+        if reason:
+            reasons.append(reason)
+        points = sum(e["points"] for e in evidence) / len(evidence) if evidence else None
+        coverage = len(evidence) / len(expected) if expected else 0
+        row["components"].append(
+            {
+                "dimension": dim,
+                "weight": weight,
+                "score": points,
+                "evidence": evidence,
+                "missing_evaluations": sorted(
+                    expected - {e["evaluation"] for e in evidence if not e.get("match")}
+                ),
+                "coverage": coverage,
+            }
+        )
+        if points is not None:
+            row["coverage"] += weight * coverage
+            weighted += points * weight * coverage
+            row["evidence_ids"].extend(e["evaluation"] for e in evidence)
+    if row["coverage"]:
+        row["quality_level"] = round(weighted / row["coverage"], 1)
+        if direct:
+            row["basis"] = "measured" if row["coverage"] >= 0.9999 else "partial"
+        else:
+            row["basis"] = "reference"
+            row["match_reason"] = "task" if "task" in reasons else "effort"
+    else:
+        row["match_reason"] = (
+            "read_failed"
+            if any(q["case"] == "read_failed" for q in row["lookups"])
+            else next(iter(reasons), "unavailable")
+        )
+        if {p[0] for p in parts} <= {f["dimension"] for f in row["inferred"]}:
+            row["basis"] = "inferred"
+            row["evidence_ids"] = sorted({f["url"] for f in row["inferred"]})
+    return row
+
+
 class TaskScores:
     def __init__(self, store, search, *, concurrency=2, ttl=604800, unknown_ttl=3600, retry=300):
         self.store, self.search = store, search
         self.slots = asyncio.Semaphore(concurrency)
         self.ttl, self.unknown_ttl, self.retry = ttl, unknown_ttl, retry
 
-    async def supplement(self, query):
+    async def supplement(self, query, *, endpoint=""):
         key = digest(
             [
                 POLICY,
+                "evidence-v2",
+                endpoint,
+                query.get("provider"),
                 query["model"],
                 query["effort"],
                 query["variant"],
@@ -306,26 +510,36 @@ class TaskScores:
             ]
         )
         async with self.store.lock("lookup:" + key):
-            cached = self.store.cached(key)
-            if cached is not None:
-                return cached, True
+            try:
+                cached = self.store.cached(key)
+            except (OSError, ValueError, TypeError, RecursionError):
+                cached = None
+            if isinstance(cached, dict) and "error" in cached:
+                error = cached["error"]
+                if error is None or isinstance(error, str):
+                    try:
+                        facts = supplement_facts(cached.get("facts"), query)
+                    except ValueError:
+                        pass
+                    else:
+                        return {"facts": facts, "error": error}, True
             try:
                 async with self.slots:
-                    facts = await self.search(query)
+                    facts = supplement_facts(await self.search(query), query)
                 value = {"facts": facts, "error": None}
                 ttl = self.ttl if facts else self.unknown_ttl
-            except (
-                ClassifierError,
-                OSError,
-                TimeoutError,
-                ValueError,
-                KeyError,
-                IndexError,
-                TypeError,
-            ) as exc:
-                value = {"facts": [], "error": getattr(exc, "code", "SEARCH_UNAVAILABLE")}
+            except Exception as exc:
+                # The search adapter is an external boundary. Never swallow cancellation
+                # (CancelledError inherits BaseException) or expose a provider error body.
+                code = exc.code if isinstance(exc, ClassifierError) else "SEARCH_UNAVAILABLE"
+                if code.startswith("PRIVACY_") or code == "CANCELLED":
+                    raise
+                value = {"facts": [], "error": code}
                 ttl = self.retry
-            self.store.cache(key, value, ttl)
+            try:
+                self.store.cache(key, value, ttl)
+            except (OSError, ValueError, TypeError, RecursionError):
+                pass
             return value, False
 
     async def score(self, needs, models):
@@ -337,9 +551,6 @@ class TaskScores:
         weights = {primary: 1} if secondary in (primary, "none") else {primary: 0.7, secondary: 0.3}
 
         async def one(m):
-            model, effort, variant = identity(m.get("canonical") or m["model"])
-            effort = m.get("effort", "") or effort
-            opts = m.get("hard", {})
             row = {k: m[k] for k in ("candidate_id", "provider", "model")}
             row.update(
                 quality_level=None,
@@ -354,6 +565,22 @@ class TaskScores:
             )
             if needs["input_status"] != "ready":
                 return row
+            try:
+                api_identity = identity(m["model"])
+                model, effort, variant = (
+                    identity(m["canonical"]) if m.get("canonical") else api_identity
+                )
+            except ValueError:
+                return row
+            effort = m.get("effort", "") or effort
+            if not isinstance(effort, str):
+                return row
+            if effort == "off":
+                effort = "none"
+            key = (match_name(model), effort, variant)
+            states = hard_states(m.get("hard"))
+            row["hard_states"] = states
+            row["hard_sources"] = {}
 
             async def lookup(dim, case, sources, protocols):
                 query = {
@@ -365,7 +592,16 @@ class TaskScores:
                     "sources": sorted(sources),
                     "protocols": protocols,
                 }
-                value, cached = await self.supplement(query)
+                endpoint = ""
+                if dim in HARD:
+                    # Never forward a registry URL or local account label to Search.
+                    provider = m["provider"]
+                    # A leaderboard alias proves neither API capabilities nor
+                    # the availability of a feature on the calling endpoint.
+                    query["model"], _, query["variant"] = api_identity
+                    query["provider"] = provider if provider in PROVIDER_DOCS else ""
+                    endpoint = digest([provider, m["model"], m.get("endpoint")])
+                value, cached = await self.supplement(query, endpoint=endpoint)
                 row["lookups"].append(
                     {
                         "dimension": dim,
@@ -378,21 +614,36 @@ class TaskScores:
                 return value["facts"]
 
             requirements = needs["task_profile"]["requirements"]
-            denied = [req for req in requirements if opts.get(req) is False]
+            if (
+                m.get("web_via_tools") is True
+                and "web" in requirements
+                and "tools" not in requirements
+            ):
+                requirements = [*requirements, "tools"]
+            denied = [req for req in requirements if states.get(req) == "unsupported"]
             if denied:
                 row["missing_requirements"] = denied
+                row["match_reason"] = "hard"
                 return row
             for req in requirements:
-                if opts.get(req) is True:
+                if states.get(req) == "supported":
                     continue
-                case, sources = tables.case(model, req, False)
+                if req not in HARD or (req == "long_context" and needs.get("context_tokens")):
+                    # Generic "long context" prose cannot prove a numeric limit.
+                    row["missing_requirements"].append(req)
+                    continue
+                case, sources = tables.case(api_identity[0], req, False)
                 facts = await lookup(req, case, sources, [])
-                if not any(f.get("kind") == "inferred" for f in facts):
+                states[req], url = searched_capability(facts, req, api_identity[0], m["provider"])
+                if url:
+                    row["hard_sources"][req] = url
+                if states[req] != "supported":
                     row["missing_requirements"].append(req)
             if row["missing_requirements"]:
+                row["match_reason"] = "hard"
                 return row
             row["hard_ok"] = True
-            weighted = 0.0
+            parts = []
             plan = {
                 dim: tables.selected(dim, needs, variant, m.get("environment")) for dim in weights
             }
@@ -410,15 +661,9 @@ class TaskScores:
                     or not p["evaluation"].endswith(":overall")
                 }
                 expected = {p["evaluation"] for p, _ in selected.values()}
-                samples = {}
-                for r, anchors, protocol in tables.by_model[(model, effort, variant)]:
-                    if protocol["id"] in selected:
-                        samples[protocol["id"]] = {
-                            **r,
-                            "points": percentile(r["raw"], anchors, protocol["direction"]),
-                            "via": "snapshot",
-                            "reference_version": protocol["reference_version"],
-                        }
+                samples = {
+                    pid: snapshot_score(run) for pid, run in tables.index.exact(key, selected)
+                }
                 counts = Counter(s["evaluation"] for s in samples.values())
                 missing = {e for e in expected if counts[e] != 1}
                 case, sources = tables.case(model, dim, bool(expected) and not missing)
@@ -444,51 +689,53 @@ class TaskScores:
                                     or len(set(anchors)) < 2
                                 ):
                                     continue
+                            points = percentile(f["raw"], anchors, p["direction"])
+                            if not finite_score(points):
+                                continue
                             samples.setdefault(
                                 p["id"],
                                 {
                                     **p,
                                     **f,
-                                    "points": percentile(f["raw"], anchors, p["direction"]),
+                                    "points": points,
                                     "via": "search",
                                 },
                             )
-                # Multiple harnesses/formats of one evaluation cannot give it extra votes.
-                # Without a specified environment, conflicting protocols remain unknown.
-                by_eval = defaultdict(list)
-                for sample in samples.values():
-                    if not m.get("environment") or m["environment"] == sample["environment"]:
-                        by_eval[sample["evaluation"]].append(sample)
-                evidence = [items[0] for items in by_eval.values() if len(items) == 1]
-                points = sum(e["points"] for e in evidence) / len(evidence) if evidence else None
-                missing = sorted(expected - {e["evaluation"] for e in evidence})
-                coverage = len(evidence) / len(expected) if expected else 0
-                row["components"].append(
-                    {
-                        "dimension": dim,
-                        "weight": weight,
-                        "score": points,
-                        "evidence": evidence,
-                        "missing_evaluations": missing,
-                        "coverage": coverage,
-                    }
+                evidence, reason = component_evidence(
+                    tables, key, m.get("effort_mode"), m.get("environment"), selected, samples
                 )
-                if points is not None:
-                    row["coverage"] += weight * coverage
-                    weighted += points * weight * coverage
-                    row["evidence_ids"].extend(e["evaluation"] for e in evidence)
-            if row["coverage"]:
-                row["quality_level"] = round(weighted / row["coverage"], 1)
-                row["basis"] = "measured" if row["coverage"] >= 0.9999 else "partial"
-            elif set(weights) <= {f["dimension"] for f in row["inferred"]}:
-                row["basis"] = "inferred"
-                row["evidence_ids"] = sorted({f["url"] for f in row["inferred"]})
-            return row
+                parts.append((dim, weight, expected, evidence, reason))
+            return finish_score(row, parts)
 
-        candidates = await asyncio.gather(*(one(m) for m in models))
+        async def isolated(m):
+            try:
+                return await one(m)
+            except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
+                return {
+                    **{key: m[key] for key in ("candidate_id", "provider", "model")},
+                    "quality_level": None,
+                    "coverage": 0,
+                    "basis": "unknown",
+                    "evidence_ids": [],
+                    "components": [],
+                    "lookups": [],
+                    "inferred": [],
+                    "hard_ok": False,
+                    "missing_requirements": [],
+                    "error": "INVALID_MODEL_DATA",
+                }
+
+        candidates = await asyncio.gather(
+            *(
+                isolated(m)
+                for m in models
+                if isinstance(m, dict)
+                and all(isinstance(m.get(k), str) for k in ("candidate_id", "provider", "model"))
+            )
+        )
         return {
             "score_scale": 10,
-            "pipeline_version": POLICY,
+            "pipeline_version": SCORING_VERSION,
             "source": "gemma",
             "status": "ok" if any(m["evidence_ids"] for m in candidates) else "abstain",
             "input_status": needs["input_status"],

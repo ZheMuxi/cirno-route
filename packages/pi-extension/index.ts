@@ -2,12 +2,13 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { Text } from '@earendil-works/pi-tui';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
-import { BoardRouting, formatBoards } from './benchmark-routing.mjs';
+import { BoardRouting, formatBoards, formatMatchSummary } from './benchmark-routing.mjs';
 import { randomUUID } from 'node:crypto';
 import { classify, ClassifierError, formatResult, readConfig } from './core.mjs';
 import { LocalBackend } from './local-backend.mjs';
-import { classifyCatalog, eligibleCatalog, formatResearch, validateResearch } from './catalog.mjs';
-import { PricePreference, PricingError, PRICE_MODES, priceMode, recommend, resolvePrice } from './pricing.mjs';
+import { classifyCatalog, eligibleCatalog, formatResearch, resilientResearch } from './catalog.mjs';
+import { HardCapabilities, capabilitySummary, checkedAt, enforceCapabilities, endpointId } from './hard-capabilities.mjs';
+import { ModelRotation, PricePreference, PricingError, PRICE_MODES, priceMode, recommend, resolvePrice } from './pricing.mjs';
 import { loadEffectivePrices, syncResearchPrices } from './pricing-sync.mjs';
 import { buildPricingContext } from './pricing-context.mjs';
 import { RoutingError, sameModel, switchRecommendedModel, switchHabitModel, switchPreferredModel } from './routing.mjs';
@@ -18,6 +19,9 @@ import { HabitStore, HabitError, hash, habitScope, manualTaskProfile, validProfi
 import { createPrivacyGuard } from './privacy.mjs';
 import { PrivacyError } from './privacy-policy.mjs';
 import { ModelHealth } from './model-health.mjs';
+import { HealthChecks } from './health-checks.mjs';
+import { healthFailure } from './health-errors.mjs';
+import { installPrivacyTransport } from './privacy-transport.mjs';
 import { binding, TEAM_GUIDE, TeamError, TeamTurn } from './team-router.mjs';
 import { registerTeamTools, TEAM_TOOLS } from './team-tools.mjs';
 import { runTeamSession, workerTools } from './team-session.mjs';
@@ -39,6 +43,11 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   habitServices?: { store: HabitStore; semantic: SemanticBackend; manualProfile?: typeof manualTaskProfile },
   boardAdmin?: LocalBackend) {
   const boards = cfg.leaderboards ? new BoardRouting(cfg.leaderboards, backend, boardAdmin ?? backend) : null;
+  let lastMatchSummary = '';
+  const startRotations = () => ({ ordinary:new ModelRotation(), coordinator:new ModelRotation(), worker:new ModelRotation() });
+  let rotations = startRotations();
+  const capabilities = boards?.capabilities ?? new HardCapabilities();
+  let evidenceRevision = capabilities.revision;
   let automatic = false;
   let superMode = false;
   let team: TeamTurn | null = null;
@@ -81,12 +90,34 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   type ActiveModel = NonNullable<ExtensionContext['model']>;
   let pendingPreference: { id: string; text: string; scope: PreferenceScope; source: 'automatic' | 'manual';
     modelId: string; epoch: number; current: () => boolean; completed: boolean; failed: boolean } | null = null;
-  const health = new ModelHealth();
-  let turnModels: NonNullable<ExtensionContext['model']>[] = [];
-  let turnHealthMessages: any[] = [];
+  const health = new ModelHealth(cfg.model_health);
+  const checks = new HealthChecks(health, backend.project);
+  let dispatchGuard: { close(): void } | undefined;
+  type HealthBinding = Pick<ActiveModel,'provider' | 'id' | 'api' | 'baseUrl'>;
+  let turnModels: HealthBinding[] = [];
+  const turnTargets = new Map<string,ReturnType<typeof health.target>>();
+  let responseMeta: { status:number; retryAfterMs?:number } | undefined;
+  let turnResult: { model:HealthBinding; target:ReturnType<typeof health.target>; result:ReturnType<typeof health.outcome> } | undefined;
+  let retryRoute: ((model:HealthBinding) => Promise<boolean>) | undefined;
+  let turnHasOutput = false;
+  let turnToolError = false;
+  let routedBinding: string | undefined;
   function snapshotModels(ctx: ExtensionContext) {
-    turnModels = (ctx.modelRegistry?.getAvailable() ?? []).map(model => ({ ...model }));
-    if (ctx.model && !turnModels.some(model => sameModel(model, ctx.model))) turnModels.push({ ...ctx.model });
+    const snapshot = ({ provider,id,api,baseUrl }: ActiveModel) => ({ provider,id,api,baseUrl });
+    turnModels = (ctx.modelRegistry?.getAvailable() ?? []).map(snapshot);
+    if (ctx.model) {
+      turnModels = turnModels.filter(m => m.id !== ctx.model!.id || m.provider !== ctx.model!.provider);
+      turnModels.push(snapshot(ctx.model));
+    }
+    turnTargets.clear();
+    for (const m of turnModels) turnTargets.set(endpointId(m),health.target(m));
+  }
+  function finishHealth(cancelled = false) {
+    const current = turnResult;
+    turnResult = undefined;
+    if (!current || cancelled || (turnToolError && current.result?.kind === 'unknown')) return;
+    checks.record(current.model, current.target, current.result);
+    return current;
   }
   let pendingUse: { id: string; source: string; text: string; profile: any; scope: string;
     provider: string; model: string; epoch: number; embedding?: number[] } | null = null;
@@ -148,8 +179,9 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   });
   function preferenceView(ctx: ExtensionContext, getModels: () => ActiveModel[], role: string, mode: string,
     tools: string[], prices = effectivePrices(ctx)) {
-    if (boards?.revision !== boardRevision) {
+    if (boards?.revision !== boardRevision || evidenceRevision !== capabilities.revision) {
       approvals.clear(); boardRevision = boards?.revision;
+      evidenceRevision = capabilities.revision;
     }
     const models = preferenceCandidates(cfg, ctx, getModels());
     return { models, generation: preferences?.generation(), scope: buildPreferenceScope({ role, priceMode: mode, models, prices, tools,
@@ -223,6 +255,10 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   }
   function guardTeam(ctx: ExtensionContext, data: unknown) {
     privacy.restricted(ctx, data);
+    if (ctx.model && !health.isAvailable(ctx.model)) {
+      ctx.abort();
+      throw new TeamError('TEAM_MODEL_UNAVAILABLE');
+    }
     if (!privacy.enforce(ctx) || !teamModels(ctx).some(m => binding(m) === binding(ctx.model))) {
       ctx.abort();
       throw new PrivacyError('PRIVACY_TEAM_COORDINATOR_UNAVAILABLE');
@@ -231,26 +267,49 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
   async function scoreTask(text: string, ctx: ExtensionContext, { signal, getModels, limitConfigured,
     images = false, includeTaskProfile = false, worker = false, coordinator = false,
     activeTools = pi.getActiveTools?.() ?? [], onProgress }) {
-    if (boards) return boards.score(cfg, text, {signal, images, worker, coordinator, onProgress,
-      activeTools, thinking: pi.getThinkingLevel?.(),
-      getModels: () => getModels().filter(m => health.isAvailable(m)
-        && (!ctx.scopedModels?.length || ctx.scopedModels.some(s => binding(s.model) === binding(m))))});
-    const classificationConfig = limitConfigured && cfg.candidate_source !== 'pi' && Array.isArray(cfg.candidates)
-      ? { ...cfg, candidates: cfg.candidates.filter(c => getModels().some(m =>
+    if (boards) {
+      const result = await boards.score(cfg, text, {signal, images, worker, coordinator, onProgress,
+        activeTools, thinking: pi.getThinkingLevel?.(), currentModel: ctx.model, thinkingSettings: pi.getSettings?.(),
+        getModels: () => getModels().filter(m => health.isAvailable(m)
+          && (!ctx.scopedModels?.length || ctx.scopedModels.some(s => binding(s.model) === binding(m))))});
+      if (!signal?.aborted && result.input_status === 'ready') {
+        lastMatchSummary = formatMatchSummary(result.candidates, worker ? '工作模型' : coordinator ? '统筹' : '普通');
+      }
+      return result;
+    }
+    const before = getModels().map(m => ({ ...m }));
+    const classificationConfig = cfg.candidate_source !== 'pi' && Array.isArray(cfg.candidates)
+      ? { ...cfg, candidates: cfg.candidates.filter(c => before.some(m =>
         m.provider === (c.provider ?? 'cirno-gateway') && m.id === c.model)) } : cfg;
-    if (limitConfigured && classificationConfig.candidate_source !== 'pi' && classificationConfig.candidates?.length === 0) {
+    if ((limitConfigured || cfg.candidates?.length) && classificationConfig.candidate_source !== 'pi' && classificationConfig.candidates?.length === 0) {
       if (privacy.restricted(ctx)) throw new PrivacyError('PRIVACY_NO_ALLOWED_MODEL');
       throw new ClassifierError('NO_ELIGIBLE_MODEL');
     }
-    return classifyFn(classificationConfig, text, { signal, images, includeTaskProfile, getModels,
+    const result = await classifyFn(classificationConfig, text, { signal, images, getModels: () => before,
+      includeTaskProfile: includeTaskProfile || cfg.candidate_source === 'pi' || !!cfg.candidates?.length,
       getPricingContext: catalog => buildPricingContext(effectivePrices(ctx), catalog),
       research: async body => {
-        const researched = validateResearch(await backend.research(body, { signal, onProgress }), body.models);
+        const researched = resilientResearch(await backend.research(body, { signal, onProgress }), body.models);
         if (!signal.aborted) updatePrices(researched, ctx);
         return researched;
       }, onProgress,
       localClassify: (body, requestSignal) => backend.classify(body, { signal: requestSignal, onProgress }),
     });
+    const required = new Set<string>(result.task_profile?.requirements ?? []);
+    if (coordinator || (worker && activeTools.length)) required.add('tools');
+    if (images) required.add('vision');
+    const live = getModels();
+    return { ...result, candidates:result.candidates.map(row => {
+      const matches = before.filter(model => model.provider === row.provider && model.id === row.model);
+      const m = matches[0];
+      if (matches.length !== 1 || !live.some(model => sameModel(model,m)) || !health.isAvailable(m)
+        || (row.endpoint && endpointId(m) !== row.endpoint)) return { ...row, hard_ok:false };
+      if (!required.size) return { ...row, endpoint:endpointId(m) };
+      const checks = new Set(required);
+      if (checks.has('web') && !capabilities.nativeWeb(m)) checks.add('tools');
+      return { ...enforceCapabilities(row, capabilities.effective(m, { activeTools, worker }), [...checks]),
+        endpoint:endpointId(m) };
+    }) };
   }
   function beginTeam(ctx: ExtensionContext, preference: string) {
     abortTeamRun = () => ctx.abort();
@@ -260,8 +319,11 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     const workerView = ({ ctx: current, getModels, role }) => preferenceView(current, getModels,
       'worker:' + role.mode, preference, workerTools(role.mode, pi.getActiveTools(), role.checks));
     team = new TeamTurn({ coordinator: ctx.model!, preference, sessionId: ctx.sessionManager?.getSessionId?.(),
+      rotation:rotations.worker,
       guard: guardTeam, models: teamModels, prices: effectivePrices, notify: teamNotice,
-      available: async (m, signal) => (await eligibleCatalog(cfg, [m], signal)).length === 1,
+      eligible: (model, row, role) => capabilities.stillEligible(model, row, { worker:true,
+        activeTools:workerTools(role.mode, pi.getActiveTools(), role.checks) }),
+      available: async (m, signal) => health.isAvailable(m) && (await eligibleCatalog(cfg, [m], signal)).length === 1,
       preferenceScope: input => {
         if (!preferencesEnabled(input.ctx)) return null;
         const { scope, generation } = workerView(input);
@@ -287,8 +349,11 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       runWorker: (model, packet, current, signal, options) => {
         const selected = { ...model };
         const endpoint = binding(selected);
+        const target = health.target(selected);
         return runTeamSession(selected, packet, current, signal, {
           ...options, activeTools: () => pi.getActiveTools(), privacyFile: cfg.privacy_file,
+          observe: reply => capabilities.observe(selected, reply),
+          onOutcome: result => checks.record(selected,turnTargets.get(endpointId(selected)) ?? target,result),
           guard(data) {
             guardTeam(current, data);
             if (!teamModels(current).some(m => binding(m) === endpoint)) {
@@ -329,8 +394,9 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     const controller = new AbortController();
     const epoch = routeEpoch;
     const coordinator = !showScores && superMode;
+    const rotation = coordinator ? rotations.coordinator : rotations.ordinary;
     if (coordinator) preparingTeam = controller;
-    const initialModel = ctx.model;
+    const initialModel = ctx.model && { ...ctx.model };
     const state = { restoreModel: initialModel, switchingTo: null };
     if (!showScores) routeState = state;
     active.add(controller);
@@ -352,11 +418,23 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
         if (ctx.mode === 'tui' || ctx.mode === 'rpc') ctx.ui.setStatus(ENTRY, message);
         else process.stderr.write(JSON.stringify({ type: 'cirno-setup', message }) + '\n');
       };
+      let scoredResult;
+      const stillEligible = model => {
+        const live = getModels().find(m => binding(m) === binding(model));
+        if (!live || !health.isAvailable(model)) return false;
+        if (!scoredResult) return true;
+        const row = scoredResult.candidates.find(c => c.provider === model.provider && c.model === model.id
+          && (!c.endpoint || c.endpoint === endpointId(model)));
+        const options = { activeTools:pi.getActiveTools?.() ?? [] };
+        return !!live && capabilities.stillEligible(live, row, options)
+          && capabilities.stillEligible(model, row, options);
+      };
       const routeOptions = {
         getModels, getModel: () => ctx.model,
         setModel: (model) => pi.setModel(model),
         isAvailable: async (model) => health.isAvailable(model)
-          && (await eligibleCatalog(cfg, [model], signal)).length === 1,
+          && (await eligibleCatalog(cfg, [model], signal)).length === 1 && stillEligible(model),
+        eligibleAfterSwitch:stillEligible,
         isActive: () => automatic && epoch === routeEpoch,
         signal, abort: () => ctx.abort(), state,
       };
@@ -371,10 +449,50 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       let scored;
       const scores = () => scored ??= scoreTask(target, ctx, { signal, images, coordinator, includeTaskProfile: learn,
         getModels, limitConfigured: restricted || coordinator, onProgress }).then(result => {
+          scoredResult = result;
           if (initialView && !signal.aborted && epoch === routeEpoch && revision === boards?.revision
             && view().scope.namespace === initialView.scope.namespace) approvals.remember(text, initialView.scope, result);
           return result;
         });
+      function rememberSelection() {
+        if (showScores || !ctx.model || !routeOptions.isActive()) return;
+        const original = { ...ctx.model };
+        routedBinding = binding(original);
+        // Keep only one recovery opportunity, for this user turn. Reuse scores
+        // unless a cached preference/habit bypassed classification entirely.
+        retryRoute = async failed => {
+          if (!sameModel(original,failed) || !sameModel(original,ctx.model) || !routeOptions.isActive()
+            || busy || signal.aborted || !privacy.enforce(ctx)) return false;
+          busy = true;
+          active.add(controller);
+          routeState = state;
+          try {
+            const previous = await scores();
+            const live = getModels();
+            const candidates = previous.candidates.filter(row => live.some(m =>
+              m.provider === row.provider && m.id === row.model && !sameModel(m,failed)
+              && (!row.endpoint || endpointId(m) === row.endpoint) && health.isAvailable(m)));
+            if (!sameModel(original,ctx.model) || !routeOptions.isActive()) return false;
+            const alternative = recommend({ ...previous, candidates },effectivePrices(ctx),mode, new Date(), { rotation });
+            const outcome = await switchRecommendedModel(alternative,routeOptions);
+            if (outcome.status === 'skipped' || !ctx.model || !privacy.enforce(ctx)) return false;
+            routedBinding = binding(ctx.model);
+            if (coordinator) { closeTeam(); guardTeam(ctx,undefined); beginTeam(ctx,mode); }
+            rotation.record(alternative.routing);
+            teamNotice(ctx,'连接超时，本轮改用 ' + outcome.provider + '/' + outcome.model + '。');
+            return true;
+          } catch (error) {
+            if (error instanceof PrivacyError || (error instanceof RoutingError && error.code === 'ROUTER_RESTORE_FAILED')) ctx.abort();
+            teamNotice(ctx,'连接超时，未能切换到其他符合条件的模型。');
+            return false;
+          } finally {
+            if (routeState === state) routeState = null;
+            active.delete(controller);
+            busy = false;
+            if (ctx.mode === 'tui') ctx.ui.setStatus(ENTRY,modeLabel());
+          }
+        };
+      }
       if (initialView) {
         const selection = await choosePreference(text, ctx, signal, view, initialView, scores);
         if (selection) {
@@ -382,6 +500,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
             const outcome = await switchPreferredModel(selection, mode, routeOptions);
             if (outcome.status === 'skipped') return;
             if (coordinator) { guardTeam(ctx, undefined); beginTeam(ctx, mode); }
+            rememberSelection();
             habitNotice(`本地偏好命中（${selection.kind === 'exact' ? '相同任务' : '相近任务'}，${selection.supports} 条支持）：${outcome.provider}/${outcome.model}。`, ctx);
             return;
           } catch (error) {
@@ -436,13 +555,20 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
             // A price refresh or expiry during semantic verification invalidates
             // this habit's scope; classify against the current prices instead.
             if (hit && boards) {
-              const ranked = recommend(await scores(), effectivePrices(ctx), mode).routing;
+              const ranked = recommend(await scores(), effectivePrices(ctx), mode, new Date(), { rotation }).routing;
               if (hit.provider !== ranked.provider || hit.model !== ranked.model) hit = null;
               else verification = '（已核对本轮榜单、硬性要求及价格）';
+            }
+            if (hit && !boards && hit.profile?.requirements?.length) {
+              const candidate = getModels().find(m => m.provider === hit.provider && m.id === hit.model);
+              if (!candidate || !enforceCapabilities({}, capabilities.effective(candidate, {
+                activeTools:pi.getActiveTools?.() ?? [],
+              }), hit.profile.requirements).hard_ok) hit = null;
             }
             if (hit && scope === habitScope(mode, effectivePrices(ctx), permittedModels())) {
               const outcome = await switchHabitModel(hit, mode, routeOptions);
               if (outcome.status !== 'skipped') {
+                rememberSelection();
                 habitNotice(`习惯命中${verification}：${TAXONOMY.kinds[hit.profile.kind]} → ${hit.provider}/${hit.model}（已累计 ${hit.count} 次）；${verification ? '不增加计数或样本。' : '本轮跳过 Gemma，不增加计数。'}`, ctx);
               }
               return;
@@ -458,13 +584,12 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       if (signal.aborted || (!showScores && epoch !== routeEpoch)) return;
       const result = await scores();
       // Check again after classification: trust or endpoints may have changed while it ran.
-      if (privacy.restricted(ctx) || coordinator) {
+      if (!showScores || privacy.restricted(ctx) || coordinator) {
         const allowed = getModels();
-        result.candidates = result.candidates.filter(row => allowed.some(m => m.provider === row.provider && m.id === row.model));
+        result.candidates = result.candidates.filter(row => allowed.some(m => m.provider === row.provider && m.id === row.model
+          && (!row.endpoint || row.endpoint === endpointId(m))));
       }
       if (!showScores) {
-        result.candidates = result.candidates.filter(row => !(ctx.modelRegistry?.getAvailable() ?? []).some(model =>
-          model.provider === row.provider && model.id === row.model && !health.isAvailable(model)));
         if (['missing', 'unclear'].includes(result.input_status)) {
           throw new RoutingError(result.input_status === 'missing' ? 'TASK_INPUT_MISSING' : 'TASK_INPUT_UNCLEAR');
         }
@@ -473,7 +598,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       // Endpoint bindings may have changed while the remote research was running.
       prices = effectivePrices(ctx);
       if (learn) scope = habitScope(mode, prices, permittedModels());
-      const recommendation = recommend(result, prices, mode);
+      let recommendation = recommend(result, prices, mode, new Date(), { rotation });
       if (showScores) display(recommendation, ctx);
       else {
         // A changed toggle, price preference or manual model choice invalidates an in-flight route.
@@ -486,16 +611,20 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
           if (!coordinator || !(error instanceof RoutingError)
             || !['ROUTER_MODEL_UNAVAILABLE','ROUTER_SWITCH_FAILED'].includes(error.code)
             || !routeOptions.isActive() || signal.aborted || !sameModel(initialModel, ctx.model)) throw error;
-          const other = recommend({ ...result, candidates: result.candidates.filter(row =>
+          recommendation = recommend({ ...result, candidates: result.candidates.filter(row =>
             row.candidate_id !== recommendation.routing.recommended_candidate_id
-            && getModels().some(m => m.provider === row.provider && m.id === row.model)) }, effectivePrices(ctx), mode);
+            && getModels().some(m => m.provider === row.provider && m.id === row.model)) }, effectivePrices(ctx), mode, new Date(), { rotation });
           teamNotice(ctx, '首选统筹未能切换，正在按原价格偏好选择其他达标模型。');
-          outcome = await switchRecommendedModel(other, routeOptions);
+          outcome = await switchRecommendedModel(recommendation, routeOptions);
         }
         if (coordinator && outcome.status !== 'skipped' && routeOptions.isActive() && !signal.aborted) {
           if (!roster!.has(binding(ctx.model))) throw new RoutingError('ROUTER_MODEL_UNAVAILABLE');
           guardTeam(ctx, undefined);
           beginTeam(ctx, mode);
+        }
+        if (outcome.status !== 'skipped') {
+          rotation.record(recommendation.routing);
+          rememberSelection();
         }
         if (outcome.status !== 'skipped' && initialView && !preferredSwitchFailed && ctx.model
           && approvals.qualified(result).includes(preferenceId(ctx.model))) {
@@ -571,8 +700,20 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     },
   });
   pi.registerCommand('bakamodels', {
-    description: '查看榜单版本及同步状态。refresh 刷新榜单，import 导入官方快照，prices 更新 API 价格。',
+    description: 'health 查看模型健康，health refresh 重新检查，capabilities 查看硬性能力，refresh 刷新榜单，import 导入官方快照，prices 更新 API 价格。',
     handler: async (args, ctx) => {
+      if (['health','health refresh'].includes(args.trim())) {
+        if (args.trim() === 'health refresh') await checks.start(ctx.modelRegistry);
+        teamNotice(ctx,checks.summary(ctx.modelRegistry.getAvailable()));
+        return;
+      }
+      if (args.trim() === 'capabilities') {
+        const text = ctx.modelRegistry.getAvailable().map(m => m.provider + '/' + m.id + ' · '
+          + capabilitySummary(capabilities.table(m)));
+        teamNotice(ctx, ['模型能力 · 文档快照 ' + checkedAt
+          + '（含本次会话最近补查，执行时还需核对接口、工具与权限）', ...text].join('\n'));
+        return;
+      }
       if (boards && args.trim() !== 'prices') {
         try {
           const option = args.trim();
@@ -583,11 +724,12 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
             status = await boards.import(match[1], resolve(ctx.cwd, input));
           } else if (option === 'refresh') status = await boards.refresh('refresh');
           else if (!option || option === 'status') status = await boards.status();
-          else { teamNotice(ctx, '用法 /bakamodels [status | refresh | prices | import 来源 文件路径]'); return; }
+          else { teamNotice(ctx, '用法 /bakamodels [status | health | health refresh | capabilities | refresh | prices | import 来源 文件路径]'); return; }
           const models = ctx.modelRegistry.getAvailable();
           const book = effectivePrices(ctx);
           const known = models.filter(m => resolvePrice(book, m.provider, m.id).status === 'known').length;
-          teamNotice(ctx, formatBoards(status, !!boards.refreshing) + '\n官方 API 参考价格 ' + known + '/' + models.length + ' 已知');
+          teamNotice(ctx, [formatBoards(status, !!boards.refreshing),
+            '官方 API 参考价格 ' + known + '/' + models.length + ' 已知', lastMatchSummary].filter(Boolean).join('\n'));
         } catch (e) { teamNotice(ctx, '榜单操作未完成 ' + (e instanceof ClassifierError ? e.code : 'LEADERBOARD_UNAVAILABLE')); }
         return;
       }
@@ -602,7 +744,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
         const signal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal;
         const models = await eligibleCatalog(cfg, ctx.modelRegistry.getAvailable(), signal);
         if (!models.length) throw new ClassifierError('NO_ELIGIBLE_MODEL');
-        const result = validateResearch(await backend.research({
+        const result = resilientResearch(await backend.research({
           models, action: boards ? 'prices' : args.trim() === 'refresh' ? 'refresh' : 'status',
         }, { signal, onProgress: (message) => ctx.ui.setStatus(ENTRY, message) }), models);
         const update = args.trim() && !signal.aborted ? updatePrices(result, ctx) : null;
@@ -634,11 +776,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       const option = args.trim();
       if (option === 'status') {
         const models = ctx.modelRegistry?.getAvailable() ?? [];
-        const cooling = health.status().filter(row => row.retryAfterMs > 0 && models.some(model =>
-          model.provider === row.provider && model.id === row.model && !health.isAvailable(model)));
-        habitNotice(modeLabel() + '。' + (cooling.length
-          ? '\n暂时跳过：' + cooling.map(row => `${row.provider}/${row.model}（约 ${Math.ceil(row.retryAfterMs / 1000)} 秒后可重试）`).join('；')
-          : '没有处于冷却期的模型。'), ctx);
+        habitNotice(modeLabel() + '。\n' + checks.summary(models,true), ctx);
         return;
       }
       if (!['', 'off'].includes(option)) {
@@ -731,6 +869,8 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     },
   });
   pi.on('session_start', async (_event, ctx) => {
+    lastMatchSummary = '';
+    rotations = startRotations();
     closeTeam(); lastTeam = null;
     stalledTeam = false;
     if (superMode) automatic = false;
@@ -739,6 +879,29 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     routeEpoch++; pendingUse = null; manualModel = null;
     verifiedTasks.clear(); approvals.clear(); pendingPreference = null;
     privacy.start(ctx);
+    dispatchGuard?.close();
+    routedBinding = undefined; retryRoute = undefined;
+    // Reuse Pi's final dispatch guard so an auth-time URL override cannot
+    // silently redirect a previously scored model or a Super worker.
+    try {
+      dispatchGuard = installPrivacyTransport(ctx.modelRegistry,{
+        assertRequest(model, _context, options, requested) {
+          if (model.type && model.type !== 'chat') return;
+          if (sameModel(requested,model) && (options?.apiKey || options?.headers?.authorization)) {
+            turnTargets.set(endpointId(model),health.bind(model,options));
+          }
+          if (!routedBinding || !automatic) return;
+          if (!sameModel(requested,model)) {
+            health.note(health.target(requested),{ kind:'address' });
+            throw new RoutingError('ROUTER_ENDPOINT_CHANGED');
+          }
+          if ((!team && routedBinding !== binding(model)) || !health.isAvailable(model)
+              || !ctx.modelRegistry.getAvailable().some(m => sameModel(m,model)))
+            throw new RoutingError('ROUTER_MODEL_UNAVAILABLE');
+        },
+      });
+    } catch { dispatchGuard = undefined; } // Registries without a Pi transport still have the selection checks.
+    void checks.start(ctx.modelRegistry);
     if (boards) void boards.start().catch(() => {});
     if (ctx.mode === 'tui') ctx.ui.setStatus(ENTRY, modeLabel());
   });
@@ -746,7 +909,9 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     closeTeam();
     pendingUse = null; pendingPreference = null;
     snapshotModels(ctx);
-    turnHealthMessages = [];
+    turnResult = undefined; responseMeta = undefined;
+    retryRoute = undefined; routedBinding = undefined;
+    turnHasOutput = false; turnToolError = false;
     try { privacy.observe(event, ctx); }
     catch { privacy.enforce(ctx); return; }
     if (event.messageType !== 'user') { privacy.enforce(ctx); return; }
@@ -768,6 +933,7 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       return;
     }
     // An explicit manual selection owns the next turn; when routing is off it remains the current choice.
+    if (manualModel && automatic && !health.isAvailable(manualModel)) manualModel = null;
     if (manualModel && sameModel(manualModel, ctx.model) && preferencesEnabled(ctx)) {
       manualModel = null;
       if (privacy.enforce(ctx) && !event.images?.length && ctx.model) {
@@ -800,20 +966,41 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     routeEpoch++;
     verifiedTasks.clear();
     pendingUse = null;
-    manualModel = event.source === 'restore' ? null : event.model;
+    manualModel = event.source === 'restore' ? null : { ...event.model };
+    retryRoute = undefined; routedBinding = undefined;
     if (routeState) routeState.restoreModel = event.model;
   });
-  pi.on('agent_start', async (_event, ctx) => { displayedModel = null; snapshotModels(ctx); });
+  pi.on('agent_start', async (_event, ctx) => {
+    displayedModel = null; responseMeta = undefined; snapshotModels(ctx);
+  });
+  pi.on('tool_execution_start', async () => { turnHasOutput = true; });
+  pi.on('message_update', async event => {
+    const chunk = event.assistantMessageEvent;
+    if (chunk?.type === 'text_delta' && chunk.delta.length) turnHasOutput = true;
+  });
+  pi.on('after_provider_response', async event => {
+    // Only keep interpreted timing hints. Provider headers may contain credentials.
+    const result = healthFailure(event);
+    responseMeta = event.status >= 400 ? { status:event.status,
+      ...(result.retryAfterMs !== undefined ? {retryAfterMs:result.retryAfterMs} : {}) } : undefined;
+  });
   pi.on('agent_end', async (event, ctx) => {
+    for (const reply of event.messages) {
+      if (reply.role !== 'assistant') continue;
+      const matches = turnModels.filter(m => m.provider === reply.provider && m.id === reply.model);
+      if (matches.length === 1 && (!(reply as any).baseUrl || (reply as any).baseUrl === matches[0].baseUrl))
+        capabilities.observe(matches[0], reply);
+    }
     // Pi may emit agent_end for each automatic retry. Count only after the entire run settles.
     // Retain outcome metadata only, never task text or provider error bodies.
     const final = event.messages.findLast(message => message.role === 'assistant');
-    if (final) turnHealthMessages.push({ role: 'assistant', provider: final.provider, model: final.model,
-      stopReason: final.stopReason, content: [{ type: 'text',
-        text: final.content.some(part => part.type === 'text' && part.text.trim()) ? 'nonempty' : '' }] });
-    if (event.messages.some(message => message.role === 'toolResult' && message.isError)) {
-      turnHealthMessages.push({ role: 'toolResult', isError: true });
-    }
+    const sent = turnModels.filter(m => m.provider === final?.provider && m.id === final?.model);
+    turnResult = final && sent.length === 1 ? { model:sent[0],target:turnTargets.get(endpointId(sent[0])),
+      result:health.outcome(sent[0],final,responseMeta) } : undefined;
+    responseMeta = undefined;
+    turnToolError ||= event.messages.some(m => m.role === 'toolResult' && m.isError);
+    turnHasOutput ||= event.messages.some(m => m.role === 'toolResult' || (m.role === 'assistant'
+      && (m.stopReason === 'toolUse' || m.content?.some(c => c.type === 'toolCall' || (c.type === 'text' && c.text.trim())))));
     if (pendingPreference) {
       const use = pendingPreference;
       const replies = event.messages.filter(m => m.role === 'assistant');
@@ -846,6 +1033,18 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     } finally { active.delete(controller); ctx.ui.setStatus(ENTRY, modeLabel()); }
   });
   pi.on('agent_before_settle', async (event, ctx) => {
+    if (event.outcome === 'error' && !ctx.signal?.aborted && !event.continue && !event.context.pendingMessages.length) {
+      const outcome = finishHealth();
+      const retry = retryRoute;
+      retryRoute = undefined;
+      if (outcome?.result?.kind === 'timeout' && retry && !turnHasOutput && !team?.status().jobs.length
+          && await retry(outcome.model)) {
+        pendingUse = null; pendingPreference = null;
+        return { continue:true, entries:[{ type:'custom_message' as const, customType:'cirno-timeout-recovery',
+          display:false, content:'上一模型在返回内容前超时。请完成本轮用户原始任务。' }] };
+      }
+      return;
+    }
     if (!superMode || !team || event.outcome !== 'completed' || ctx.signal?.aborted ||
         team.controller.signal.aborted || event.continue || event.context.pendingMessages.length) return;
     const jobs = team.status().jobs;
@@ -875,8 +1074,9 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
       await preferences.record({ ...use, shouldRecord: current });
     }
     closeTeam();
-    health.recordTurn(turnHealthMessages, { cancelled: event.aborted || !!ctx.signal?.aborted, models: turnModels });
-    turnHealthMessages = [];
+    finishHealth(event.aborted || !!ctx.signal?.aborted);
+    retryRoute = undefined; routedBinding = undefined;
+    turnModels = []; turnTargets.clear();
   });
   // Read the actual assistant message, so a model switched by another extension is not mislabeled.
   // message_end is a fallback for transports that omit model identity at message_start.
@@ -901,6 +1101,8 @@ export function registerClassifier(pi: ExtensionAPI, cfg: ReturnType<typeof read
     for (const controller of active) controller.abort();
     approvals.clear(); pendingPreference = null;
     privacy.close();
-    await Promise.all([backend.close(), habits?.semantic.close(), boards?.close()]);
+    dispatchGuard?.close(); dispatchGuard = undefined;
+    retryRoute = undefined; routedBinding = undefined; turnResult = undefined;
+    await Promise.all([backend.close(), habits?.semantic.close(), boards?.close(), checks.close()]);
   });
 }

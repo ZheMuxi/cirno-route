@@ -15,7 +15,7 @@ from .benchmark_sources import (
     AUTO,
     EPOCH,
     MANUAL,
-    POLICY,
+    SCORING_VERSION,
     arena,
     arena_manifest,
     epoch,
@@ -249,7 +249,7 @@ class BoardStore:
         return self.status()
 
     def status(self):
-        return {"policy": POLICY, "sources": list(self.state().values())}
+        return {"policy": SCORING_VERSION, "sources": list(self.state().values())}
 
     def import_file(self, source, path):
         if source not in MANUAL:

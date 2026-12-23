@@ -235,7 +235,10 @@ class Failure(Contract):
 
 
 def valid_source_url(value):
+    if not isinstance(value, str) or not value or len(value) > 8192:
+        return False
     try:
+        value.encode("utf-8")
         url = urlsplit(value)
         if (
             url.scheme not in {"https", "http"}
@@ -250,8 +253,45 @@ def valid_source_url(value):
             return ipaddress.ip_address(url.hostname).is_global
         except ValueError:
             return "." in url.hostname
-    except (ValueError, TypeError):
+    except ValueError:
         return False
+
+
+def response_text(value, limit):
+    if not isinstance(value, str):
+        return ""
+    value = value[:limit]
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return ""
+    return value
+
+
+def response_content(response):
+    choices = response.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices else None
+    if not isinstance(choice, dict) or choice.get("finish_reason") != "stop":
+        raise ClassifierError("RESEARCH_INVALID_FINDINGS")
+    message = choice.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str):
+        raise ClassifierError("RESEARCH_INVALID_FINDINGS")
+    try:
+        return strict_json(content)
+    except (ValueError, RecursionError):
+        raise ClassifierError("RESEARCH_INVALID_FINDINGS") from None
+
+
+def response_usage(response):
+    usage = response.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    return {
+        key: usage[key]
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+        if type(usage.get(key)) is int and usage[key] >= 0
+    }
 
 
 def credential(env, filename):
@@ -259,11 +299,54 @@ def credential(env, filename):
     if not value:
         try:
             value = Path(filename).read_text().strip()
+        except UnicodeError:
+            raise ClassifierError("RESEARCH_KEY_INVALID") from None
         except OSError:
             raise ClassifierError("RESEARCH_KEY_UNAVAILABLE") from None
     if not 16 <= len(value) <= 512 or not all(33 <= ord(c) <= 126 for c in value):
         raise ClassifierError("RESEARCH_KEY_INVALID")
     return value
+
+
+def isolate_assessments(payload, source_ids):
+    """Keep the nine-dimension card schema, dropping only ungrounded or ambiguous rows."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("assessments"), list):
+        return payload
+    rows = {}
+    seen = set()
+    for item in payload["assessments"]:
+        if not isinstance(item, dict) or item.get("dimension") not in DIMENSIONS:
+            continue
+        name = item["dimension"]
+        if name in seen:
+            rows.pop(name, None)
+            continue
+        seen.add(name)
+        try:
+            assessment = Assessment.model_validate(item)
+        except ValueError:
+            continue
+        if any(key not in source_ids for key in assessment.source_ids):
+            continue
+        if assessment.level is not None and (
+            not assessment.source_ids or not assessment.basis.strip()
+        ):
+            continue
+        rows[name] = item
+    if len(rows) == len(DIMENSIONS) == len(payload["assessments"]):
+        return payload
+    if not rows:
+        raise ValueError("no valid assessments")
+    # Free text may restate a rejected level. Only send validated per-item claims.
+    return {
+        **payload,
+        "summary": "部分分项未能核实，仅保留有依据的资料。",
+        "limitations": [],
+        "assessments": [
+            rows.get(d, {"dimension": d, "level": None, "basis": "", "source_ids": []})
+            for d in DIMENSIONS
+        ],
+    }
 
 
 def validate_findings(findings, sources):
@@ -354,9 +437,13 @@ def card_from_profile(identity, profile):
     card.capabilities = [
         LABELS[a.dimension] for a in f.assessments if a.level is not None and a.level > 0
     ]
+    # The prefix and revision also count toward the evidence identifier's length limit.
+    candidate_id = identity.candidate_id
+    if len(candidate_id) > 87:
+        candidate_id = f"{candidate_id[:70]}-{digest(candidate_id)[:16]}"
     card.evidence = [
         Evidence(
-            evidence_id=f"web-{identity.candidate_id}-{revision[:8]}",
+            evidence_id=f"web-{candidate_id}-{revision[:8]}",
             source="configured",
             summary=summary,
         )
@@ -413,7 +500,13 @@ class CapabilityResearch:
         try:
             if path.stat().st_size > 200000:
                 return None
-            profile = Profile.model_validate(strict_json(path.read_text()))
+            data = strict_json(path.read_text())
+            if isinstance(data, dict) and isinstance(data.get("sources"), list):
+                sources = [Source.model_validate(s) for s in data["sources"]]
+                data["findings"] = isolate_assessments(
+                    data.get("findings"), {s.source_id for s in sources}
+                )
+            profile = Profile.model_validate(data)
             if (
                 profile.cache_key != self.key(identity, legacy=legacy)
                 or profile.identity != identity
@@ -422,6 +515,8 @@ class CapabilityResearch:
                 or any(not valid_source_url(s.url) for s in profile.sources)
             ):
                 return None
+            # Escaped, unpaired Unicode can parse but cannot be hashed or emitted as UTF-8.
+            profile.model_dump_json()
             validate_findings(profile.findings, profile.sources)
             price = validate_price(identity, profile.findings.pricing, profile.sources)
             if price != profile.findings.pricing:
@@ -437,7 +532,7 @@ class CapabilityResearch:
                     # receive its first official-API lookup under the new policy.
                     profile.pricing_retry_after = 0
             return profile
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
 
     def save(self, profile):
@@ -469,7 +564,7 @@ class CapabilityResearch:
             failure = Failure.model_validate(strict_json(path.read_text()))
             if failure.cache_key == self.key(identity) and failure.retry_after > self.now():
                 return failure
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
         return None
 
@@ -515,7 +610,7 @@ class CapabilityResearch:
             raise ClassifierError("RESEARCH_TIMEOUT") from None
         except httpx.HTTPError:
             raise ClassifierError("RESEARCH_UNAVAILABLE") from None
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):
             raise ClassifierError("RESEARCH_INVALID_RESPONSE") from None
 
     async def search(self, client, key, query, prefix):
@@ -534,19 +629,19 @@ class CapabilityResearch:
                 continue
             limit = 9000 if prefix in {"p", "retryprice"} else 6000
             excerpt = "\n".join(
-                value[:limit]
+                value
                 for field in ("summary", "content")
-                if isinstance(value := item.get(field), str) and value
+                if (value := response_text(item.get(field), limit))
             )[:9000]
             if not excerpt.strip():
                 continue
             found.append(
                 Source(
                     source_id=f"{prefix}{len(found) + 1}",
-                    url=item["url"][:8192],
-                    title=str(item.get("title", ""))[:300],
+                    url=item["url"],
+                    title=response_text(item.get("title"), 300),
                     excerpt=excerpt,
-                    published_at=item.get("date") if isinstance(item.get("date"), str) else None,
+                    published_at=response_text(item.get("date"), 100) or None,
                 )
             )
         return found
@@ -704,25 +799,10 @@ class CapabilityResearch:
                 response = await self.post(
                     client, self.settings.base_url + "/chat/completions", key, body
                 )
-                profile.pricing_usage = {
-                    k: v
-                    for k, v in response.get("usage", {}).items()
-                    if k in {"prompt_tokens", "completion_tokens", "total_tokens"}
-                    and isinstance(v, int)
-                    and not isinstance(v, bool)
-                    and v >= 0
-                }
-                try:
-                    choice = response["choices"][0]
-                    if choice.get("finish_reason") != "stop":
-                        raise ValueError("truncated price response")
-                    pricing = resolve_researched_price(
-                        cached.identity,
-                        parse_price(strict_json(choice["message"]["content"])),
-                        sources,
-                    )
-                except (KeyError, IndexError, TypeError, ValueError):
-                    raise ClassifierError("RESEARCH_INVALID_FINDINGS") from None
+                profile.pricing_usage = response_usage(response)
+                pricing = resolve_researched_price(
+                    cached.identity, parse_price(response_content(response)), sources
+                )
             capability_ids = set(profile.findings.identity_source_ids).union(
                 *(a.source_ids for a in profile.findings.assessments)
             )
@@ -801,11 +881,8 @@ class CapabilityResearch:
                 key,
                 body,
             )
+            parsed = response_content(response)
             try:
-                choice = response["choices"][0]
-                if choice.get("finish_reason") != "stop":
-                    raise ValueError("truncated or tool response")
-                parsed = strict_json(choice["message"]["content"])
                 # Capability identity and provider pricing are independent evidence.
                 pricing = (
                     parse_price(parsed.get("pricing"))
@@ -815,23 +892,18 @@ class CapabilityResearch:
                 findings = (
                     unknown_findings()
                     if isinstance(parsed, dict) and parsed.get("identity_status") == "unverified"
-                    else Findings.model_validate(parsed)
+                    else Findings.model_validate(
+                        isolate_assessments(parsed, {s.source_id for s in sources})
+                    )
                 )
                 if unresolved_alias(identity, findings, sources):
                     findings = unknown_findings()
                 findings.pricing = resolve_researched_price(identity, pricing, sources)
                 validate_findings(findings, sources)
-                response_model = str(response.get("model", ""))[:200]
+                response_model = response_text(response.get("model"), 200)
                 # Preserve usage counters only, not arbitrary provider payloads.
-                usage = {
-                    k: v
-                    for k, v in response.get("usage", {}).items()
-                    if k in {"prompt_tokens", "completion_tokens", "total_tokens"}
-                    and isinstance(v, int)
-                    and not isinstance(v, bool)
-                    and v >= 0
-                }
-            except (KeyError, IndexError, TypeError, ValueError):
+                usage = response_usage(response)
+            except (TypeError, ValueError):
                 raise ClassifierError("RESEARCH_INVALID_FINDINGS") from None
         ttl = (
             self.settings.ttl_hours
@@ -884,7 +956,7 @@ class CapabilityResearch:
                     self.settings.search_api_key_file,
                 )
             except ClassifierError as exc:
-                if request.action != "ensure" or any(p is None for p in profiles):
+                if request.action != "ensure":
                     raise
                 credential_error = exc.code  # Valid capability cards remain usable.
         finished = 0
@@ -975,7 +1047,7 @@ class CapabilityResearch:
                                     "RESEARCH_HTTP_429",
                                 }:
                                     fatal = error
-                        if error and cached is None:
+                        if error and cached is None and credential_error is None:
                             try:
                                 self.save_failure(identity, error)
                             except OSError:

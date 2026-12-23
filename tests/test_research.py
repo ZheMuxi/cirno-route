@@ -170,12 +170,28 @@ async def test_empty_search_and_ambiguous_identity_cannot_produce_scores(tmp_pat
         lambda f: f["assessments"][0].update(source_ids=[]),
         lambda f: f["assessments"][0].update(level=True),
         lambda f: f["assessments"][0].update(dimension="vision"),
-        lambda f: f.update(identity_source_ids=[]),
     ],
 )
-async def test_rejects_unsupported_findings(tmp_path, mutation):
+async def test_rejects_only_the_unsupported_assessment(tmp_path, mutation):
     provider = Provider()
     mutation(provider.findings)
+    research = CapabilityResearch(settings(tmp_path), transport=httpx.MockTransport(provider))
+    request = ResearchRequest(models=[identity()])
+    result = await research.run(request)
+    row = result["models"][0]
+    assert row["error"] is None
+    card = row["candidate"]
+    assert "编程" not in card["capabilities"] and "推理" in card["capabilities"]
+    assert "编程=未知" in card["evidence"][0]["summary"]
+    if provider.findings["assessments"][0]["dimension"] == "vision":
+        assert "视觉" not in card["capabilities"]
+    cached = (await research.run(request))["models"][0]
+    assert cached["cache_hit"] and cached["candidate"] == card
+
+
+async def test_missing_identity_evidence_still_rejects_the_whole_card(tmp_path):
+    provider = Provider()
+    provider.findings["identity_source_ids"] = []
     result = await CapabilityResearch(
         settings(tmp_path), transport=httpx.MockTransport(provider)
     ).run(ResearchRequest(models=[identity()]))

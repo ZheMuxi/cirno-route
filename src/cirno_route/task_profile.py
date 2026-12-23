@@ -49,6 +49,9 @@ vision：是否必须处理图片内容？long_context：是否明确需要处�
 例：执行测试，并且只返回严格JSON结果 => tools=true, structured_output=true。
 例：写一个返回JSON的函数，只给代码，不运行 => tools=false, structured_output=false。
 例：解释如何运行测试，不实际执行，只用自然语言 => tools=false, structured_output=false。
+例：不要联网，读取文件，只输出 JSON => web=false, tools=true, structured_output=true。
+例：Without tools or browsing, return JSON only => tools=false, web=false, structured_output=true。
+分项判断否定词的作用范围，“不仅……还……”和 not only ... but also ... 表示两项都需要。
 格式、工具等约束不构成第二个并重任务；解释概念并仅用JSON回答仍是 qa，不是 mixed。
 task_profile 不表达用户偏好，也不改变评分；不能因为需要记忆而强行选择类型。
 """

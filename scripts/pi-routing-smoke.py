@@ -16,8 +16,8 @@ def valid_classification(result, price_mode):
     if result.get("score_scale") != 10:
         return len(result["candidates"]) == result.get("research", {}).get("total")
     return (
-        result.get("pipeline_version") == "task-percentiles-v1"
-        and routing.get("policy_version") == "benchmark-price-v1"
+        result.get("pipeline_version") == "task-percentiles-v2"
+        and routing.get("policy_version") == "benchmark-price-v2"
         and any(
             row["provider"] == routing.get("provider")
             and row["model"] == routing.get("model")

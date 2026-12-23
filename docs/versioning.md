@@ -10,8 +10,9 @@
 
 ## 当前版本
 
-- `v0.7.0` 为当前版本，支持 Super 工作包使用受限工作区工具、按依赖派工及验收，新增本地模型偏好。[版本说明](../releases/v0.7.0.md)
-- `v0.6.0` 为上一版，包含官方榜单同步、十分制任务分、定向能力补查和报告式 Pi 多模型协作。[版本说明](../releases/v0.6.0.md)
+- `v0.8.0` 为当前版本和后续研究的对照基线，包含统一硬性能力、模型健康管理、分层榜单匹配及同等条件下的选模轮换。[基线说明](../releases/v0.8.0.md)
+- `v0.7.0` 为上一版，支持 Super 工作包使用受限工作区工具、按依赖派工及验收，新增本地模型偏好。[版本说明](../releases/v0.7.0.md)
+- `v0.6.0` 包含官方榜单同步、十分制任务分、定向能力补查和报告式 Pi 多模型协作。[版本说明](../releases/v0.6.0.md)
 - `v0.5.0` 可用于恢复四分制 Pi 路由，支持文件保护、官方 API 参考价格及跨语言习惯核验。[版本说明](../releases/v0.5.0.md)
 - `v0.4.0` 含 E5 语义匹配及习惯路由。需要限制文件外发的会话应使用 v0.5.0 或更高版本。
 - `v0.3.0`：使用内置原生推理和 V2.1 评分标准，不读取习惯库。
@@ -58,12 +59,12 @@ node --test packages/pi-extension/*.test.mjs
 这是源码及锁定依赖的人工回退流程，尚未实现自动发布目录切换。开始前退出 Pi，并停止自己启动的独立分类 HTTP 服务；不要终止其他应用的 llama.cpp 服务。
 
 1. 在项目目录运行 `git status --short`，必须没有未提交文件。有开发改动时先保留现场，明确保存方式；未经用户要求，不为回退自行创建提交，勿用 `reset --hard` 或 `clean` 丢弃改动。
-2. 从 v0.7.0 回退时，切换到上一版固定标签 `v0.6.0` 并同步锁定依赖。保留 `.runtime/model-preferences.json` 和已有习惯、会话等本地数据，以便切回时继续使用。[v0.6.0 版本说明](../releases/v0.6.0.md)
+2. 从 v0.8.0 回退时，切换到上一版固定标签 `v0.7.0` 并同步锁定依赖。保留本机的榜单快照、偏好、习惯和会话，以便切回时继续使用。[v0.7.0 版本说明](../releases/v0.7.0.md)
 
 ```bash
 # 从仓库根目录执行
 git fetch origin --tags
-git switch --detach v0.6.0
+git switch --detach v0.7.0
 uv sync --frozen --python 3.12
 ./scripts/install-native-runtime.sh
 ./scripts/install-semantic-runtime.sh
@@ -74,7 +75,7 @@ uv sync --frozen --python 3.12
 5. 回到当前版本并恢复锁定的原生与语义依赖：
 
 ```bash
-git switch --detach v0.7.0
+git switch --detach v0.8.0
 uv sync --frozen --python 3.12
 ./scripts/install-native-runtime.sh
 ./scripts/install-semantic-runtime.sh

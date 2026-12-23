@@ -1,25 +1,67 @@
 import { createHash } from 'node:crypto';
+import { clampThinkingLevel } from '@earendil-works/pi-ai';
 import { eligibleCatalog } from './catalog.mjs';
 import { ClassifierError } from './core.mjs';
 import { validProfile } from './habits.mjs';
+import { HARD, HardCapabilities, endpointId, hardFlags, enforceCapabilities, trustedLink } from './hard-capabilities.mjs';
+import { sameModel } from './routing.mjs';
 
 const fail = code => { throw new ClassifierError(code); };
 const dimensions = ['frontend','coding','math','reasoning','knowledge','text','chinese'];
 const safe = s => typeof s === 'string' && s.length > 0 && s.length <= 200 && !/[\x00-\x1f\x7f]/.test(s);
+const date = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
+  && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+const thinkingLevels = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
-export function validateBoardConfig(config) {
+function validAliasBaseUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048 || /[\s\\]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.hash;
+  } catch { return false; }
+}
+
+export function benchmarkEffort(model, { worker, thinking, currentModel, thinkingSettings } = {}) {
+  if (model.reasoning === false) return { effort:'', effort_mode:'na' };
+  if (model.reasoning !== true) return { effort:'', effort_mode:'unknown' };
+  // Super workers omit the reasoning option in their embedded Pi loop.
+  if (worker) return { effort:'', effort_mode:'default' };
+  let requested = thinking;
+  if (thinkingSettings && !sameModel(model, currentModel)) {
+    // Pi's direct setModel applies the target's defaults before clamping its level.
+    requested = thinkingSettings.modelThinkingLevels?.[`${model.provider}/${model.id}`]
+      ?? thinkingSettings.defaultThinkingLevel ?? thinking ?? 'medium';
+  }
+  if (!thinkingLevels.has(requested)) return { effort:'', effort_mode:'unknown' };
+  const level = clampThinkingLevel(model, requested);
+  const mapped = model.thinkingLevelMap?.[level];
+  if (mapped !== undefined && !safe(mapped)) return { effort:'', effort_mode:'unknown' };
+  const effort = mapped ?? level;
+  return { effort:effort === 'off' ? 'none' : effort, effort_mode:'explicit' };
+}
+
+function validateContainer(config) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) fail('INVALID_BENCHMARK_CONFIG');
   if (config.models !== undefined && (!config.models || typeof config.models !== 'object' || Array.isArray(config.models))) fail('INVALID_BENCHMARK_CONFIG');
+}
+
+export function validateBoardConfig(config) {
+  validateContainer(config);
   for (const [id, row] of Object.entries(config.models ?? {})) {
+    if (row?.api_verified && !row.canonical && !row.hard && !row.environment && safe(id) && id.includes('/')) continue;
     let url;
     try { url = new URL(row.source_url); } catch { fail('INVALID_BENCHMARK_CONFIG'); }
     if (!safe(id) || !id.includes('/') || url.protocol !== 'https:' || url.username || url.password
       || /artificial[\W_]*analysis/i.test(row.source_url)
       || (row.canonical !== undefined && !safe(row.canonical))
-      || (row.environment !== undefined && !safe(row.environment))
-      || Object.entries(row.hard ?? {}).some(([k,v]) => !['tools','web','vision','structured_output','long_context'].includes(k) || typeof v !== 'boolean'))
+      || (row.environment !== undefined && !safe(row.environment)))
       fail('INVALID_BENCHMARK_CONFIG');
     if (row.canonical) {
+      if ((row.valid_until !== undefined && !date(row.valid_until))
+        || (row.alias_api !== undefined && !safe(row.alias_api))
+        || (row.alias_base_url !== undefined && !validAliasBaseUrl(row.alias_base_url))) {
+        fail('INVALID_BENCHMARK_CONFIG');
+      }
       const quoted = typeof row.identity_quote === 'string' && row.identity_quote.length <= 800
         ? row.identity_quote.toLowerCase() : '';
       const ids = [id.slice(id.indexOf('/') + 1).toLowerCase(), row.canonical.toLowerCase()];
@@ -34,6 +76,24 @@ export function validateBoardConfig(config) {
   }
 }
 
+export function formatMatchSummary(rows, role) {
+  const eligible = rows.filter(row => row.hard_ok && !row.missing_requirements?.length);
+  const count = (...bases) => eligible.filter(row => bases.includes(row.basis)).length;
+  const direct = count('measured', 'partial'), reference = count('reference'), inferred = count('inferred');
+  const unknown = eligible.length - direct - reference - inferred;
+  const share = eligible.length ? Math.round((direct + reference) * 100 / eligible.length) + '%' : '无符合条件的候选';
+  const reasons = { effort:'推理档位不同或未披露', task:'缺少目标分项', not_listed:'未收录该型号',
+    no_panel:'参照组不足', ambiguous:'评测冲突', variant:'变体不符', read_failed:'读取失败', unavailable:'无对应成绩' };
+  const details = Object.entries(reasons).map(([key, label]) => {
+    const n = eligible.filter(row => row.match_reason === key).length;
+    return n ? label + ' ' + n : '';
+  }).filter(Boolean);
+  return '最近一次评分（' + role + '）· 有分 ' + (direct + reference) + '/' + eligible.length + '（' + share + '）'
+    + ' · 直接实测 ' + direct + ' · 条件参考 ' + reference + ' · 资料推定 ' + inferred
+    + ' · 未知 ' + unknown + ' · 硬性筛选排除 ' + (rows.length - eligible.length)
+    + (details.length ? '\n未直接匹配 · ' + details.join(' · ') : '');
+}
+
 export function formatBoards(s, running = false) {
   return ['榜单评分 ' + s.policy + (running ? ' · 后台同步中' : ''), ...s.sources.map(b => {
     const check = b.checked ? ' · 上次检查 ' + new Date(b.checked * 1000).toISOString() : '';
@@ -44,8 +104,17 @@ export function formatBoards(s, running = false) {
 
 export class BoardRouting {
   constructor(config, backend, admin) {
-    validateBoardConfig(config);
-    this.config = config; this.backend = backend; this.admin = admin;
+    validateContainer(config);
+    const models = {};
+    this.invalid = new Set();
+    for (const [id, mapping] of Object.entries(config.models ?? {})) {
+      try {
+        validateBoardConfig({ models:{ [id]:mapping } });
+        models[id] = mapping;
+      } catch { this.invalid.add(id); }
+    }
+    this.config = { ...config, models }; this.backend = backend; this.admin = admin;
+    this.capabilities = new HardCapabilities(this.config);
     this.profiles = new Map();
     this.refreshing = null;
     this.adminQueue = Promise.resolve();
@@ -95,13 +164,17 @@ export class BoardRouting {
     this.revision++;
     return result;
   }
-  async score(cfg, text, { signal, images, getModels, activeTools, thinking, worker, coordinator, onProgress }) {
+  async score(cfg, text, { signal, images, getModels, activeTools = [], thinking, currentModel, thinkingSettings,
+    worker, coordinator, onProgress }) {
     if (!text?.trim() || Buffer.byteLength(text) > 10000) fail(text?.trim() ? 'CONTEXT_TOO_LARGE' : 'EMPTY_TASK');
     const started = performance.now();
-    const live = getModels().filter(m => (!m.type || m.type === 'chat') && m.api !== 'pi-virtual'
-      && (cfg.candidate_source === 'pi' || cfg.candidates.some(c => (c.provider ?? 'cirno-gateway') === m.provider && c.model === m.id)));
-    if (images && !live.some(m => m.input?.includes('image')
-      || (!m.input && this.config.models?.[m.provider + '/' + m.id]?.hard?.vision))) fail('TEXT_ONLY_CLASSIFIER');
+    const live = getModels().filter(m => m && (!m.type || m.type === 'chat') && m.api !== 'pi-virtual'
+      && !this.invalid.has(m.provider + '/' + m.id)
+      && (cfg.candidate_source === 'pi' || cfg.candidates.some(c => (c.provider ?? 'cirno-gateway') === m.provider && c.model === m.id)))
+      .map(m => ({ ...m }));
+    if (images && !live.some(m => this.capabilities.effective(m, { worker, activeTools }).vision.state !== 'unsupported')) {
+      fail('TEXT_ONLY_CLASSIFIER');
+    }
     const catalog = await eligibleCatalog(cfg, live, signal);
     if (!catalog.length) fail('NO_ELIGIBLE_MODEL');
     const key = createHash('sha256').update(text).digest('hex');
@@ -122,23 +195,24 @@ export class BoardRouting {
     if (images) required.add('vision');
     if (needs.context_tokens > 0) required.add('long_context');
     const task = { primary: needs.primary, secondary: needs.secondary, input_status: needs.input_status,
+      context_tokens: needs.context_tokens,
       webdev_focus:needs.webdev_focus ?? 'overall', specialty:needs.specialty ?? 'general',
       task_profile: { ...needs.task_profile, requirements: [...required] } };
+    const tables = new Map();
+    const today = new Date().toISOString().slice(0, 10);
     const models = catalog.map(c => {
       const m = live.find(m => m.provider === c.provider && m.id === c.model);
       const override = this.config.models?.[c.provider + '/' + c.model] ?? {};
-      const hard = { ...override.hard };
-      if (Array.isArray(m.input)) hard.vision = m.input.includes('image') && hard.vision !== false;
-      if (Number.isFinite(m.contextWindow)) hard.long_context = m.contextWindow >= (needs.context_tokens || 32768) && hard.long_context !== false;
-      else if (needs.context_tokens > 0) hard.long_context = false;
-      if (!activeTools.length) hard.tools = false;
-      if (worker || (!activeTools.some(t => /web|browse|search.internet/i.test(t)) && hard.web !== true)) hard.web = false;
-      if (worker) hard.vision = false;
-      const level = worker ? null : (m.thinkingLevelMap && Object.hasOwn(m.thinkingLevelMap, thinking)
-        ? m.thinkingLevelMap[thinking] : thinking);
-      const effort = m.reasoning && typeof level === 'string' ? (level === 'off' ? 'none' : level) : '';
-      return { candidate_id:c.candidate_id, provider:c.provider, model:c.model, hard, effort,
-        ...(override.canonical ? {canonical:override.canonical} : {}), ...(override.environment ? {environment:override.environment} : {}) };
+      const table = this.capabilities.effective(m, { worker, activeTools, contextTokens:needs.context_tokens });
+      tables.set(c.candidate_id, table);
+      const alias = override.canonical && (override.valid_until === undefined || today <= override.valid_until)
+        && (override.alias_api === undefined || override.alias_api === m.api)
+        && (override.alias_base_url === undefined || override.alias_base_url === m.baseUrl);
+      return { candidate_id:c.candidate_id, provider:c.provider, model:c.model,
+        hard:hardFlags(table), endpoint:endpointId(m), ...benchmarkEffort(m, { worker, thinking, currentModel, thinkingSettings }),
+        web_via_tools:required.has('web') && !this.capabilities.nativeWeb(m),
+        ...(alias ? {canonical:override.canonical} : {}),
+        ...(override.environment && (!override.canonical || alias) ? {environment:override.environment} : {}) };
     });
     onProgress?.('读取本地榜单并核对任务所需分项…');
     const firstSync = this.refreshing;
@@ -154,14 +228,38 @@ export class BoardRouting {
     }
     signal?.throwIfAborted();
     const result = await this.backend.request('board_score', { needs:task, models }, { signal, onProgress });
-    if (result.score_scale !== 10 || !Array.isArray(result.candidates) || result.candidates.length !== models.length
-      || result.candidates.some((r,i) => r.candidate_id !== models[i].candidate_id || r.provider !== models[i].provider
-        || r.model !== models[i].model || (r.quality_level !== null && (!Number.isFinite(r.quality_level) || r.quality_level < 0 || r.quality_level > 10))))
-      fail('INVALID_BENCHMARK_RESULT');
-    for (const row of result.candidates) {
-      const mapping = this.config.models?.[row.provider + '/' + row.model];
-      if (mapping?.canonical) row.alias = { model:mapping.canonical, source_url:mapping.source_url };
+    if (result?.score_scale !== 10 || !Array.isArray(result.candidates)) fail('INVALID_BENCHMARK_RESULT');
+    const candidates = [];
+    for (const expected of models) {
+      const matches = result.candidates.filter(r => r?.candidate_id === expected.candidate_id);
+      const row = matches[0];
+      if (matches.length !== 1 || row.provider !== expected.provider || row.model !== expected.model
+        || (row.quality_level !== null && (!Number.isFinite(row.quality_level) || row.quality_level < 0 || row.quality_level > 10))
+        || !Array.isArray(row.evidence_ids) || typeof row.hard_ok !== 'boolean') continue;
+      const table = tables.get(row.candidate_id);
+      const requiredHere = new Set(required);
+      if (expected.web_via_tools) requiredHere.add('tools');
+      for (const name of HARD) {
+        const state = row.hard_states?.[name];
+        if (table[name].state === 'unknown' && requiredHere.has(name) && row.hard_states) {
+          const url = row.hard_sources?.[name];
+          if (['supported','unsupported'].includes(state) && trustedLink(url)) {
+            table[name] = { state, source:'search', url };
+          }
+          this.capabilities.recordLookup(expected.endpoint, name, table[name].state, url);
+        }
+      }
+      // An aggregate "ok" from an older worker cannot prove any unknown requirement.
+      const checked = enforceCapabilities(row, table, [...requiredHere]);
+      checked.endpoint = expected.endpoint;
+      checked.context_tokens = needs.context_tokens;
+      if (expected.canonical) {
+        const mapping = this.config.models[row.provider + '/' + row.model];
+        checked.alias = { model:expected.canonical, source_url:mapping.source_url };
+      } else delete checked.alias;
+      candidates.push(checked);
     }
-    return { ...result, latency_ms:Math.round(performance.now()-started), task_sha256:key };
+    return { ...result, candidates, task_profile:task.task_profile, context_tokens:needs.context_tokens,
+      latency_ms:Math.round(performance.now()-started), task_sha256:key };
   }
 }

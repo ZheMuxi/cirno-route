@@ -2,7 +2,7 @@
 
 CirnoRoute 使用本地 Gemma 4 E4B 分析任务与候选模型资料，再结合用户明确选择的价格偏好，为 Pi 选择回答模型。也可以单独使用 CLI、Python 接口或本地 HTTP API，只获取分类结果。
 
-当前版本为 **v0.7.0**。Pi 可以从本机的选模记录学习个人偏好。Super 模式支持按依赖分派工作包，由执行模型操作文件并向统筹交付成果。[v0.7.0 修改报告](releases/v0.7.0.md) · [榜单评分与操作说明](docs/benchmark-routing.md)
+当前版本为 **v0.8.0**，作为后续路由研究的对照基线。普通路由和 Super 协作共用模型健康检查与硬性能力筛选。评分时区分直接实测、条件参考和资料推定，同等条件下轮换选模。[v0.8.0 基线说明](releases/v0.8.0.md) · [榜单评分与操作说明](docs/benchmark-routing.md)
 
 ## 主要功能
 
@@ -132,6 +132,9 @@ PYKEYS
 | --- | --- |
 | `/classify 任务内容` | 只分类，查看全部候选的评分和推荐 |
 | `/bakamodels` | 查看快照版本、同步状态、异常和价格覆盖 |
+| `/bakamodels capabilities` | 查看各模型的五项[硬性能力与证据来源](docs/benchmark-routing.md#硬性能力如何判断) |
+| `/bakamodels health` | 查看[模型健康状态](docs/automatic-routing.md#模型健康管理)、暂停原因和剩余冷却时间 |
+| `/bakamodels health refresh` | 重新检查服务目录、支持的余额接口及受管本地服务，不生成回答 |
 | `/bakamodels refresh` | 立即同步 Arena 和 Epoch 官方分项 |
 | `/bakamodels import 来源 文件路径` | 导入其他三个榜的官方快照 |
 | `/bakamodels prices` | 单独更新官方 API 参考价格 |
@@ -236,6 +239,7 @@ node --test packages/pi-extension/*.test.mjs
 - [本地模型自动准备及生命周期](docs/pi-managed-runtime.md)
 - [本地语义匹配与习惯路由](docs/task-habits.md)
 - [受保护文件与可信模型](docs/file-privacy.md)
+- [v0.8.0 基线说明](releases/v0.8.0.md)
 - [v0.7.0 修改报告](releases/v0.7.0.md)
 - [v0.6.0 修改报告](releases/v0.6.0.md)
 - [v0.5.0 版本说明](releases/v0.5.0.md)
