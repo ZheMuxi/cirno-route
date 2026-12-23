@@ -15,7 +15,10 @@ HUB = "https://huggingface.co/api/datasets/lmarena-ai/leaderboard-dataset/revisi
 EPOCH = "https://epoch.ai/data/benchmark_data.zip"
 AUTO = ("arena-text", "arena-webdev", "epoch")
 MANUAL = ("livebench", "superclue", "decathlon")
+# The calibration and lookup keys of existing protocols stay stable across
+# matching-policy changes. Only a different panel needs a new protocol ID.
 POLICY = "task-percentiles-v1"
+SCORING_VERSION = "task-percentiles-v2"
 DIMENSIONS = ("frontend", "coding", "math", "reasoning", "knowledge", "text", "chinese")
 SPECIALTIES = (
     "general",
@@ -176,6 +179,8 @@ def identity(label):
         label, qualifiers = paren.groups()
         for item in map(str.strip, qualifiers.split(",")):
             if re.fullmatch(EFFORT, item):
+                if effort and effort != item:
+                    raise ValueError("conflicting effort")
                 effort = item
             elif re.fullmatch(r"\d{8}", item):
                 label += "-" + item
@@ -183,6 +188,8 @@ def identity(label):
                 environment += ("; " if environment else "") + item
     suffix = re.fullmatch(r"(.+?)[_](" + EFFORT + r")", label)
     if suffix:
+        if effort and effort != suffix[2]:
+            raise ValueError("conflicting effort")
         label, effort = suffix.groups()
     return (
         re.sub(r"[\s_]+", "-", label.strip()),
@@ -229,6 +236,8 @@ def record(board, section, label, raw, version, url, *, effort="", environment="
         and (not math.isfinite(value) or (unit == "fraction" and not 0 <= value <= 1))
     ):
         raise ValueError("invalid measurement")
+    if effort == "off":
+        effort = "none"
     if effort and named_effort and effort != named_effort:
         raise ValueError("conflicting effort")
     return {

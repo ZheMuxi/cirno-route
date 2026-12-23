@@ -1,0 +1,150 @@
+{
+  "schema_version": "1",
+  "checked_at": "2026-12-16",
+  "sources": [
+    {
+      "provider": "deepseek",
+      "api": "openai-completions",
+      "base_url": "https://api.deepseek.com",
+      "models": ["deepseek-flash", "deepseek-v4-pro"],
+      "url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "source": "provider",
+      "hard": {"tools": "supported", "structured_output": "supported", "long_context": "supported"}
+    },
+    {
+      "provider": "deepseek",
+      "api": "openai-completions",
+      "base_url": "https://api.deepseek.com",
+      "models": ["deepseek-flash"],
+      "url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "source": "provider",
+      "hard": {"vision": "supported"}
+    },
+    {
+      "provider": "deepseek",
+      "api": "openai-completions",
+      "base_url": "https://api.deepseek.com",
+      "models": ["deepseek-v4-pro"],
+      "url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "source": "provider",
+      "hard": {"vision": "unsupported"}
+    },
+    {
+      "provider": "openai",
+      "api": "openai-responses",
+      "base_url": "https://api.openai.com/v1",
+      "models": ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol"],
+      "url": "https://developers.openai.com/api/docs/models/{model}",
+      "source": "provider",
+      "hard": {"tools": "supported", "web": "supported", "vision": "supported", "structured_output": "supported", "long_context": "supported"}
+    },
+    {
+      "provider": "opencode-go",
+      "api": "anthropic-messages",
+      "base_url": "https://opencode.ai/inference/go/anthropic",
+      "models": ["qwen3.8-flash"],
+      "url": "https://docs.modelstudio.console.alibabacloud.com/en/model-studio/qwen3-8-flash",
+      "source": "vendor",
+      "hard": {"tools": "supported", "web": "supported", "vision": "supported", "structured_output": "supported"}
+    },
+    {
+      "provider": "opencode-go",
+      "api": "anthropic-messages",
+      "base_url": "https://opencode.ai/inference/go/anthropic",
+      "models": ["qwen3.8-max"],
+      "url": "https://docs.modelstudio.console.alibabacloud.com/en/model-studio/qwen3-8-max",
+      "source": "vendor",
+      "hard": {"tools": "supported", "web": "supported", "vision": "supported", "structured_output": "supported"}
+    },
+    {
+      "provider": "opencode-go",
+      "api": "anthropic-messages",
+      "base_url": "https://opencode.ai/inference/go/anthropic",
+      "models": ["claude-haiku-5-5"],
+      "url": "https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-haiku-5-5",
+      "source": "vendor",
+      "hard": {"tools": "supported", "structured_output": "supported"}
+    },
+    {
+      "provider": "opencode-go",
+      "api": "openai-completions",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "models": ["glm-5.3-flash"],
+      "url": "https://docs.z.ai/guides/llm/glm-5.3-flash",
+      "source": "vendor",
+      "hard": {"vision": "supported", "long_context": "supported"}
+    },
+    {
+      "provider": "opencode-go",
+      "api": "openai-completions",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "models": ["gemini-4-argon"],
+      "url": "https://ai.google.dev/gemini-api/docs/models/gemini-4-argon",
+      "source": "vendor",
+      "hard": {"vision": "supported", "web": "supported", "tools": "supported", "structured_output": "supported"}
+    },
+    {
+      "provider": "opencode-go",
+      "api": "openai-responses",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "models": ["grok-4.7"],
+      "url": "https://docs.grok.com/developers/models/grok-4.7",
+      "source": "vendor",
+      "hard": {"vision": "supported", "tools": "supported", "structured_output": "supported"}
+    },
+    {
+      "provider": "opencode-go",
+      "api": "openai-completions",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "models": ["hy3", "hy4"],
+      "url": "https://cloud.tencent.com/document/product/1823/130051",
+      "source": "vendor",
+      "hard": {"tools": "supported", "structured_output": "supported", "long_context": "supported"}
+    },
+    {
+      "provider": "opencode-go",
+      "api": "openai-completions",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "models": ["hy4"],
+      "url": "https://cloud.tencent.com/document/product/1823/130051",
+      "source": "vendor",
+      "hard": {"vision": "supported"}
+    },
+    {
+      "provider": "opencode-go",
+      "api": "anthropic-messages",
+      "base_url": "https://opencode.ai/inference/go/anthropic",
+      "models": ["claude-haiku-5-5"],
+      "url": "https://platform.claude.com/docs/en/models/haiku-5-5/overview",
+      "source": "vendor",
+      "hard": {"vision": "supported"}
+    },
+    {
+      "provider": "opencode-go",
+      "api": "openai-completions",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "models": ["glm-5.3"],
+      "url": "https://docs.z.ai/guides/llm/glm-5.3",
+      "source": "vendor",
+      "hard": {"tools": "supported", "structured_output": "supported", "vision": "unsupported", "long_context": "supported"}
+    },
+    {
+      "provider": "opencode-go",
+      "api": "openai-completions",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "models": ["kimi-k3", "kimi-k3.1-pro"],
+      "url": "https://platform.kimi.ai/",
+      "source": "vendor",
+      "hard": {"vision": "supported", "long_context": "supported"}
+    },
+    {
+      "provider": "opencode-go",
+      "api": "openai-completions",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "models": ["kimi-k3"],
+      "url": "https://platform.kimi.ai/",
+      "source": "vendor",
+      "hard": {"tools": "supported"}
+    }
+  ]
+}

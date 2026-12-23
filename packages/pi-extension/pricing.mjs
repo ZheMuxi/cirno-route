@@ -144,14 +144,49 @@ const expensive = (a, b) => {
 export function suitable(result, row) {
   if (!row || result.source !== 'gemma' || result.status === 'blocked'
     || ['missing','unclear'].includes(result.input_status) || !row.evidence_ids?.length) return false;
+  if (row.hard_ok === false || row.missing_requirements?.length) return false;
+  const requirements = row.required ?? result.task_profile?.requirements ?? [];
+  if (requirements.some(name => row.hard_states && row.hard_states[name] !== 'supported'
+      || row.capabilities?.[name]?.state === 'unsupported')) return false;
   if (result.score_scale !== 10) return Number.isInteger(row.quality_level) && row.quality_level >= 3 && row.quality_level <= 4;
   if (row.hard_ok !== true) return false;
   if (row.basis === 'inferred') return row.quality_level === null && row.coverage === 0;
-  return ['measured','partial'].includes(row.basis) && row.coverage > 0 && row.coverage <= 1
+  const reference = row.basis === 'reference' && ['effort', 'task'].includes(row.match_reason);
+  return (reference || ['measured','partial'].includes(row.basis)) && row.coverage > 0 && row.coverage <= 1
     && Number.isFinite(row.quality_level) && row.quality_level >= 0 && row.quality_level <= 10;
 }
 
-export function recommend(result, book, mode = 'balanced', now = new Date()) {
+// Same-task measurements compete on coverage, quality and price. A disclosed
+// matching budget breaks a tie, but does not monopolize the candidate pool.
+function evidenceTier(row) {
+  if (row.basis === 'reference' && row.match_reason === 'task') return 1;
+  return row.basis === 'measured' || row.basis === 'partial' || row.basis === 'reference' ? 2 : 0;
+}
+
+const modelKey = row => JSON.stringify([row.provider, row.model]);
+
+// Per-session, in-memory round robin. A random starting order removes the
+// first-turn advantage of any provider, model ID, or registry position.
+export class ModelRotation {
+  constructor(seed = randomUUID()) {
+    this.seed = seed;
+    this.last = new Map();
+    this.turn = 0;
+  }
+  preview(peers) {
+    return peers.map(row => {
+      const id = modelKey(row);
+      return { row, last:this.last.get(id) ?? 0,
+        rank:createHash('sha256').update(this.seed).update(id).digest('hex') };
+    }).sort((a,b) => a.last - b.last || a.rank.localeCompare(b.rank))[0].row;
+  }
+  record(route) {
+    if (!(route?.tie_count > 1)) return;
+    this.last.set(modelKey(route), ++this.turn);
+  }
+}
+
+export function recommend(result, book, mode = 'balanced', now = new Date(), { rotation, loads } = {}) {
   if (!Object.hasOwn(PRICE_MODES, mode)) fail('PRICE_PREFERENCE_INVALID');
   const candidates = result.candidates.map(row => ({
     ...row, pricing: resolvePrice(book, row.provider, row.model, now),
@@ -159,8 +194,10 @@ export function recommend(result, book, mode = 'balanced', now = new Date()) {
   // Unknown/unsupported/partial capabilities never become suitable merely by being cheap.
   const ten = result.score_scale === 10;
   const qualified = candidates.filter(r => suitable(result, r));
-  const coverage = Math.max(0, ...qualified.map(r => r.coverage ?? 0));
-  const eligible = ten ? qualified.filter(r => r.coverage === coverage) : qualified;
+  const tier = Math.max(0, ...qualified.map(evidenceTier));
+  const peers = ten ? qualified.filter(r => evidenceTier(r) === tier) : qualified;
+  const coverage = Math.max(0, ...peers.map(r => r.coverage ?? 0));
+  const eligible = ten ? peers.filter(r => r.coverage === coverage) : peers;
   const highest = Math.max(-1, ...eligible.map(r => r.quality_level ?? -1));
   const top = eligible.filter(r => (r.quality_level ?? -1) === highest).sort(mode === 'premium' ? expensive : cheap);
   const tolerance = ten ? (mode === 'cheap' ? 2 : 0.5) : 1;
@@ -178,16 +215,33 @@ export function recommend(result, book, mode = 'balanced', now = new Date()) {
     reason = 'LARGE_SAVING_WITH_SMALL_QUALITY_GAP';
   }
   if (selected && !Number.isFinite(cost(selected))) reason = 'PRICE_UNKNOWN_QUALITY_ONLY';
+  let tieCount = 0;
+  if (selected && (ten || rotation || loads)) {
+    let tied = eligible.filter(r => r.quality_level === selected.quality_level && cost(r) === cost(selected));
+    if (ten) {
+      const direct = tied.filter(r => r.basis === 'measured' || r.basis === 'partial');
+      if (direct.length) tied = direct;
+    }
+    if (loads) {
+      const load = r => loads.get(modelKey(r)) ?? 0;
+      const least = Math.min(...tied.map(load));
+      tied = tied.filter(r => load(r) === least);
+    }
+    tieCount = tied.length;
+    selected = tieCount > 1 ? (rotation ?? new ModelRotation()).preview(tied) : tied[0];
+  }
   candidates.sort((a, b) => {
     if (a.candidate_id === b.candidate_id) return 0;
     if (a.candidate_id === selected?.candidate_id) return -1;
     if (b.candidate_id === selected?.candidate_id) return 1;
+    if (ten && evidenceTier(a) !== evidenceTier(b)) return evidenceTier(b) - evidenceTier(a);
     return mode === 'premium' ? quality(a, b) || expensive(a, b) : best(a, b);
   });
   return { ...result, candidates,
     routing: {
-      policy_version: ten ? 'benchmark-price-v1' : 'quality-price-v1', price_preference: mode,
+      policy_version: ten ? 'benchmark-price-v2' : 'quality-price-v1', price_preference: mode,
       recommended_candidate_id: selected?.candidate_id ?? null,
+      ...(tieCount > 1 ? { tie_count:tieCount } : {}),
       provider: selected?.provider ?? null, model: selected?.model ?? null,
       reason, minimum_quality: ten ? null : 3,
       comparison: { currency: 'USD', input_tokens: 1000, output_tokens: 1000, cache_hit_ratio: 0 },
@@ -221,11 +275,12 @@ export function formatRecommendation(routing) {
     PRICE_UNKNOWN_QUALITY_ONLY: '缺少可比价格，退回能力优先',
     NO_SUITABLE_CANDIDATE: '当前没有可推荐的候选，需要有效分类、必要任务资料及至少 3/4 的有依据评分',
   };
-  if (routing.policy_version === 'benchmark-price-v1') {
+  if (['benchmark-price-v1', 'benchmark-price-v2'].includes(routing.policy_version)) {
     reasons.LARGE_SAVING_WITH_SMALL_QUALITY_GAP = '能力差距不超过 0.5 分，参考成本节省超过三分之二';
     reasons.NO_SUITABLE_CANDIDATE = '当前缺少满足硬性要求且有任务能力依据的候选';
   }
   return `价格偏好：${PRICE_MODES[routing.price_preference]} · 推荐：`
     + (routing.model ? `${routing.provider}/${routing.model}` : '暂不推荐')
-    + `\n${reasons[routing.reason] ?? routing.reason}`;
+    + `\n${reasons[routing.reason] ?? routing.reason}`
+    + (routing.tie_count > 1 ? ' · ' + routing.tie_count + ' 个同等候选，按会话轮换' : '');
 }

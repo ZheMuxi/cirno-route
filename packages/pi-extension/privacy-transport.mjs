@@ -27,7 +27,7 @@ export class PrivacyTransportError extends Error {
 
 function unavailable() { throw new PrivacyTransportError(); }
 
-function guardProvider(provider, state) {
+function guardProvider(provider, state, requested) {
   const methods = new Map();
   return new Proxy(provider, {
     get(target, property) {
@@ -38,7 +38,7 @@ function guardProvider(provider, state) {
         // disappears. Newly prepared requests use the restored runtime normally.
         if (!state.guards.size) unavailable();
         for (const guard of state.guards.keys()) {
-          const result = guard.assertRequest(model, context, options);
+          const result = guard.assertRequest(model, context, options, requested);
           if (result && typeof result.then === 'function') {
             Promise.resolve(result).catch(() => {});
             unavailable();
@@ -69,10 +69,12 @@ export function installPrivacyTransport(registry, guard) {
     if (descriptor && (!('value' in descriptor) || !descriptor.writable)) unavailable();
     state = { original: runtime.prepareRequest, descriptor, guards: new Map(), wrapper: null };
     state.wrapper = async function (...args) {
+      const { provider, id, api, baseUrl } = args[0] ?? {};
+      const requested = { provider, id, api, baseUrl };
       const prepared = await Reflect.apply(state.original, this, args);
       if (!state.guards.size || !prepared?.model || !prepared?.provider
         || typeof prepared.provider !== 'object') unavailable();
-      return { ...prepared, provider: guardProvider(prepared.provider, state) };
+      return { ...prepared, provider: guardProvider(prepared.provider, state, requested) };
     };
     try {
       Object.defineProperty(runtime, INSTALLATION, { value: state, configurable: true });

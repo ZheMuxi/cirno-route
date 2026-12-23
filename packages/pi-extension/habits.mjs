@@ -67,11 +67,17 @@ export function manualTaskProfile(input) {
   if (['translate','summarize','extract','write_edit','code_explain','code_debug'].includes(kinds[0])
     && !/[\n：:]\s*\S|[“"「][^”"」]+[”"」]|```/.test(t)
     && !(kinds[0]==='translate' && /^(?:把|将)\S+翻译|^translate\s+\S+\s+(?:into|to)\s+/i.test(t))) return null;
+  // Only manual choices use this heuristic. Do not learn a requirement from a
+  // prohibition, or allow that prohibition to cancel the next positive clause.
+  const positive = t.replace(/不(?:仅仅?|只|单)|\bnot (?:only|just)\b/gi, '')
+    .split(/[,，。；;!！?\n]|[.]\s|但(?:是)?|而是|\b(?:but|instead)\b/i)
+    .map(part => part.split(/不要|不需(?:要)?|不必|禁止|不用|无需|不得|不允许|请勿|别(?:用|调用|联网)|\b(?:without|never|avoid|no|do not|don['’]t|must not)\b/i, 1)[0])
+    .join(' ');
   const requirements = [];
-  if (/联网|搜索|实时|browse|search|real.time/i.test(t)) requirements.push('web');
-  if (/调用工具|执行命令|修改文件|run command|edit files/i.test(t)) requirements.push('tools');
-  if (/图片|图像|image|photo/i.test(t)) return null;
-  if (/严格.?JSON|只输出.?JSON|valid JSON|only JSON/i.test(t)) requirements.push('structured_output');
+  if (/联网|搜索|实时|brows(?:e|ing)|search|real.time/i.test(positive)) requirements.push('web');
+  if (/调用工具|执行命令|修改文件|run commands?|edit files|(?:call|use) tools?/i.test(positive)) requirements.push('tools');
+  if (/图片|图像|image|photo/i.test(positive)) return null;
+  if (/严格.?JSON|只输出.?JSON|valid JSON|only JSON|JSON only/i.test(positive)) requirements.push('structured_output');
   return { kind:kinds[0], difficulty:/并发|一致性|跨模块|架构|严谨|concurren|distributed|architecture|rigorous/i.test(t) ? 'complex':'routine', requirements, reusable:true };
 }
 
